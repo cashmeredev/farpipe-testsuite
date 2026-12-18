@@ -3,7 +3,7 @@
 #+begin_quote
 *Learning project. Not for production use.*
 
-farpipe is a made-up protocol, not a standard. SPEC.org and this test suite were written with the help of LLMs so that I could learn C network programming against them. They have not been reviewed, may be wrong or incomplete, and passing the suite says nothing about whether an implementation is correct or safe. Do not use the protocol, the suite or anything built against it in production.
+farpipe is a made-up protocol, not a standard. SPEC.org and this test suite were written with the help of LLMs so that I could learn C network programming against them. They may be wrong or incomplete, and passing the suite says nothing about whether an implementation is correct or safe. Do not use the protocol, the suite or anything built against it in production.
 #+end_quote
 
 A conformance test suite for implementations of the farpipe protocol, modeled on the Autobahn test suite for WebSocket: numbered cases grouped by feature, runnable one at a time or all at once, with a report that shows exactly what went over the wire.

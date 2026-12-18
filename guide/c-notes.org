@@ -1,0 +1,298 @@
+#+title: C notes
+#+startup: showall
+
+These notes explain the C techniques that more than one chapter needs. Each one says what the technique does, shows it on a small example that has nothing to do with farpipe, names the trap that usually bites, and points to a free source with the full story. The chapters link here; you don't need to read this file front to back.
+
+* Numbers in network byte order
+:PROPERTIES:
+:CUSTOM_ID: byte-order
+:END:
+
+A 32-bit number is four bytes in memory, and machines disagree about their order. x86 and most ARM systems put the least significant byte first (little-endian). The protocol puts the most significant byte first (big-endian, also called network byte order), as almost every network protocol does. So a number has to be converted when it goes into a packet and when it comes out of one.
+
+=htonl= ("host to network, long") converts a 32-bit value for sending, =ntohl= converts it back after receiving; =htons= and =ntohs= do the same for 16 bits. On a big-endian machine they change nothing, which is why the code stays portable. Single bytes have no byte order and need no conversion.
+
+The converted value still has to get into the buffer at the right offset. Two common ways: =memcpy= the converted value to its place, or build the bytes yourself with shifts. Here both ways write a weather record, a 16-bit station number followed by a 32-bit reading:
+
+#+begin_src c
+#include <arpa/inet.h>
+#include <stdint.h>
+#include <string.h>
+
+void put_reading(uint8_t *out, uint16_t station, uint32_t millikelvin)
+{
+  uint16_t s = htons(station);
+  memcpy(out, &s, 2);                 /* bytes 0..1 */
+  out[2] = (uint8_t)(millikelvin >> 24);  /* bytes 2..5, most significant first */
+  out[3] = (uint8_t)(millikelvin >> 16);
+  out[4] = (uint8_t)(millikelvin >> 8);
+  out[5] = (uint8_t)millikelvin;
+}
+#+end_src
+
+Reading works the other way round: =memcpy= four bytes into a =uint32_t= and apply =ntohl=, or combine the bytes with shifts and =|=.
+
+Traps:
+- On your machine a missing conversion doesn't crash anything. The value 1 simply goes out as the bytes =01 00 00 00= and the other side reads 16777216. When the suite reports a number like 16777216, 33554432, or 65536 where it expected 1, 2, or 1, a conversion is missing.
+- Converting twice undoes the conversion. If the code that writes a field already converts, don't hand it a converted value.
+- Casting a byte pointer to =uint32_t *= and dereferencing it is not allowed in C when the address isn't suitably aligned or the bytes aren't really a =uint32_t=. Use =memcpy= or shifts.
+
+Reading: [[https://beej.us/guide/bgnet/html/#byte-order][Beej's Guide 3.2: Byte Order]], [[https://beej.us/guide/bgnet/html/#htonsman][Beej's Guide 9.12: htons(), htonl(), ntohs(), ntohl()]], [[https://beej.us/guide/bgnet/html/#serialization][Beej's Guide 7.5: Serialization]].
+
+* Datagram sizes
+:PROPERTIES:
+:CUSTOM_ID: datagram-sizes
+:END:
+
+A UDP socket keeps datagram boundaries: one call to =recv= or =recvfrom= returns exactly one datagram, never half of one and never two. You pass a buffer and its size. If the datagram is larger than the buffer, the kernel copies what fits and silently throws the rest away; the return value is then the size of the buffer, not the size of the datagram.
+
+That has two consequences. A buffer that is too small cuts off large packets, so the largest legal datagram has to fit. And you can only notice that a datagram is too large if the buffer has room for more than the largest legal one: with a buffer of exactly the maximum size, a datagram one byte too long looks like a legal one.
+
+#+begin_src c
+uint8_t buf[2048];                         /* more than any legal record */
+ssize_t n = recv(sock, buf, sizeof buf, 0);
+if (n > 600) {
+  /* this sensor never sends more than 600 bytes: drop it */
+}
+#+end_src
+
+The return value is =ssize_t=, signed, because it is -1 on an error. Check for that before you compare it with a =size_t= or convert it: -1 converted to =size_t= is the largest possible size.
+
+Reading: [[https://beej.us/guide/bgnet/html/#sendtorecv][Beej's Guide 5.8: sendto() and recvfrom()]], [[https://beej.us/guide/bgnet/html/#recvman][Beej's Guide 9.18: recv(), recvfrom()]], [[https://man7.org/linux/man-pages/man7/udp.7.html][udp(7)]].
+
+* Binary data on stdout
+:PROPERTIES:
+:CUSTOM_ID: binary-output
+:END:
+
+A payload is a run of bytes with a length. It may contain zero bytes anywhere, and it has no zero byte at the end. Functions that work on C strings (=printf("%s")=, =puts=, =fputs=, =strlen=, =strcpy=) stop at the first zero byte and read past the end when there is none. For payloads, always carry the length along and use functions that take it.
+
+Two ways to write a run of bytes to stdout:
+
+- =fwrite(buf, 1, len, stdout)= goes through the stdio buffer. It returns the number of items written; with an item size of 1, that's bytes.
+- =write(STDOUT_FILENO, buf, len)= hands the bytes straight to the kernel. It may write fewer than you ask for, for example to a pipe that is nearly full, so it has to be called in a loop until everything is out.
+
+#+begin_src c
+/* a log of fixed-size records, copied to stdout as they are */
+unsigned char record[64];
+size_t got;
+while ((got = fread(record, 1, sizeof record, stdin)) > 0) {
+  if (fwrite(record, 1, got, stdout) != got) {
+    perror("fwrite");
+    return 1;
+  }
+}
+#+end_src
+
+Traps:
+- stdio buffers stdout when it isn't a terminal, and the suite reads your stdout through a pipe. Whatever sits in the buffer reaches the pipe only when the buffer is full, when you call =fflush(stdout)=, or when the program ends through =exit= or a =return= from =main=. A program that ends with =_exit=, is killed, or crashes loses it.
+- Mixing =printf= and =write= on the same stream reorders the output, because only one of them is buffered. Pick one for the stream.
+- Messages of your own go to stderr (=fprintf(stderr, ...)=). stdout carries the stream and nothing else.
+
+Reading: [[https://man7.org/linux/man-pages/man3/fwrite.3.html][fwrite(3)]], [[https://man7.org/linux/man-pages/man2/write.2.html][write(2)]], [[https://man7.org/linux/man-pages/man3/setbuf.3.html][setbuf(3)]] on when stdio flushes.
+
+* Reading stdin to its end
+:PROPERTIES:
+:CUSTOM_ID: reading-stdin
+:END:
+
+=read(STDIN_FILENO, buf, size)= returns between 1 and =size= bytes when there is input, 0 at the end of the input, and -1 on an error. It returns as soon as some input is available, so it often returns fewer bytes than you asked for, especially from a pipe. That isn't an error and it isn't the end. Only 0 means the end.
+
+=fread= is the stdio counterpart. It keeps reading until it has the full count or reaches the end, so a short count from =fread= does mean end of input or an error; =feof(stdin)= and =ferror(stdin)= tell the two apart.
+
+#+begin_src c
+/* counts the bytes of the input */
+char buf[512];
+size_t total = 0;
+for (;;) {
+  ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
+  if (n < 0) { perror("read"); return 1; }
+  if (n == 0) break;                      /* end of input */
+  total += (size_t)n;
+}
+#+end_src
+
+Traps:
+- An empty input is legal: the very first call returns 0.
+- After the end has been reported, don't rely on reading again to report it a second time in a useful way; remember that you have seen it.
+
+Reading: [[https://man7.org/linux/man-pages/man2/read.2.html][read(2)]], [[https://man7.org/linux/man-pages/man3/fread.3.html][fread(3)]].
+
+* Waiting with a deadline
+:PROPERTIES:
+:CUSTOM_ID: deadlines
+:END:
+
+A timeout says "wait at most this long, starting now". A deadline says "wait until this moment". Programs that react to several things at once are easier to get right with deadlines: you store the moment something is due, and each time you are about to wait, you compute how long is left. If a packet arrives in between, the deadline doesn't move by itself, so a steady trickle of unrelated packets can't postpone it forever.
+
+Time for deadlines comes from a clock that never jumps: =clock_gettime(CLOCK_MONOTONIC, ...)=. The wall clock (=CLOCK_REALTIME=, =time=, =timespec_get= with =TIME_UTC=) can be set back or forward while your program runs.
+
+=poll= takes its timeout in milliseconds as an =int=; 0 means "don't wait", -1 means "wait forever". It returns the number of ready descriptors, 0 when the time ran out, and -1 on an error (=EINTR= when a signal interrupted it, which just means: compute the time left and wait again).
+
+#+begin_src c
+#include <poll.h>
+#include <stdint.h>
+#include <time.h>
+
+static int64_t now_ms(void)
+{
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* a kitchen timer: waits for a key on stdin, but no longer than until 'ring_at' */
+int wait_for_key(int64_t ring_at)
+{
+  struct pollfd p = { .fd = 0, .events = POLLIN };
+  int64_t left = ring_at - now_ms();
+  if (left < 0) left = 0;
+  return poll(&p, 1, (int)left);   /* 1: a key, 0: time is up */
+}
+#+end_src
+
+Traps:
+- Passing a fixed timeout to every wait instead of the time left restarts the clock with every packet that arrives.
+- A negative time left must become 0, not -1: -1 waits forever.
+- Milliseconds since boot fit easily in =int64_t=; keep time arithmetic in a signed 64-bit type so that differences can be negative.
+
+Reading: [[https://beej.us/guide/bgnet/html/#blocking][Beej's Guide 7.1: Blocking]], [[https://beej.us/guide/bgnet/html/#poll][Beej's Guide 7.2: poll()]], [[https://beej.us/guide/bgnet/html/#pollman][Beej's Guide 9.17: poll()]], [[https://man7.org/linux/man-pages/man2/clock_gettime.2.html][clock_gettime(2)]].
+
+* Numbers that wrap around
+:PROPERTIES:
+:CUSTOM_ID: unsigned-wraparound
+:END:
+
+Unsigned arithmetic in C never overflows: a result that doesn't fit wraps around modulo 2^N. For a =uint32_t=, =0u - 1u= is 4294967295 and =2u - 4294967294u= is 4. That is well defined and portable.
+
+A counter that wraps can't be compared with =<=: after the wrap, the newer value is the smaller one. Instead, look at the distance. =(uint32_t)(b - a)= is the number of steps forward from =a= to =b=. If that distance is less than half the circle (=0x80000000=), =b= is ahead of =a=. SPEC section 1 states the same rule from the other side.
+
+#+begin_src c
+/* ticket numbers wrap after 0xffffffff: was ticket a issued before ticket b? */
+bool issued_before(uint32_t a, uint32_t b)
+{
+  uint32_t ahead = b - a;
+  return ahead != 0 && ahead < 0x80000000u;
+}
+#+end_src
+
+Traps:
+- =a - b < 0= on unsigned values is always false; the compiler may not warn.
+- Types narrower than =int= (=uint16_t=, =uint8_t=) are promoted to =int= before arithmetic, so their difference can be negative. Cast the result back to the narrow type before you compare it.
+- The suite starts every connection at seq 0 and never gets near the wrap, so it can't catch a plain =<=. Test your comparison yourself with values on both sides of the wrap, for example =0xfffffffe= and =2=.
+
+Reading: [[https://en.cppreference.com/w/c/language/operator_arithmetic][Arithmetic operators on cppreference.com]] (section "Overflows").
+
+* A fixed set of places for an endless counter
+:PROPERTIES:
+:CUSTOM_ID: ring-index
+:END:
+
+A counter that grows without end, like a ticket number, often has to be mapped onto a fixed number of places, because only a bounded number of tickets are open at any time. The remainder does it: place = number % size. Two numbers exactly =size= apart share a place, which is fine as long as they are never both open at once.
+
+#+begin_src c
+enum { SPACES = 64 };            /* a parking garage */
+unsigned space_for(uint32_t ticket) { return ticket % SPACES; }
+#+end_src
+
+Traps:
+- The number one full size ahead of the oldest open one lands in the oldest one's place. Whatever bounds how far ahead numbers may go has to be checked before the place is used.
+- With a power of two as the size, the remainder stays consistent when a 32-bit counter wraps from 0xffffffff to 0, because 2^32 is a multiple of the size. With any other size it jumps.
+- Whether a number lies in the open range is a distance question: =(uint32_t)(n - oldest) < count=, see [[#unsigned-wraparound][numbers that wrap around]].
+
+Reading: [[https://en.cppreference.com/w/c/language/operator_arithmetic][Arithmetic operators on cppreference.com]] (section "Multiplicative operators").
+
+* Bit flags
+:PROPERTIES:
+:CUSTOM_ID: bit-flags
+:END:
+
+A flags byte holds several yes/no values, one per bit. Setting a flag is =|=, testing it is =&=, clearing it is =& ~=:
+
+#+begin_src c
+enum { LAMP_ON = 1, LAMP_BLINKING = 2 };
+uint8_t lamp = 0;
+lamp |= LAMP_ON;                 /* set */
+if (lamp & LAMP_BLINKING) { }    /* test */
+lamp &= (uint8_t)~LAMP_ON;       /* clear */
+#+end_src
+
+Test with ~&~, not with ~==~: ~lamp == LAMP_ON~ is false as soon as any other bit is set too.
+
+Reading: [[https://en.cppreference.com/w/c/language/operator_arithmetic][Arithmetic operators on cppreference.com]] (section "Bitwise logic").
+
+* Bits in an array of bytes
+:PROPERTIES:
+:CUSTOM_ID: bit-arrays
+:END:
+
+A bitmap that counts from the most significant bit keeps bit =i= in byte =i / 8= under the mask =0x80 >> (i % 8)=. Set it with =|==, test it with =&=, start from all zeros (=memset=). A count of =n= bits needs =(n + 7) / 8= bytes.
+
+#+begin_src c
+uint8_t taken[8];                 /* a cinema row of 64 seats */
+memset(taken, 0, sizeof taken);
+taken[10 / 8] |= (uint8_t)(0x80 >> (10 % 8));   /* seat 10: byte 1, mask 0x20 */
+#+end_src
+
+Traps:
+- =1 << (i % 8)= counts from the least significant bit: the bytes come out mirrored.
+- A bit count read from the network is untrusted: check that byte =i / 8= lies inside what arrived before reading it.
+
+* Checking a datagram's length before reading it
+:PROPERTIES:
+:CUSTOM_ID: length-checks
+:END:
+
+=recv= returns how many bytes the datagram had, or -1. Every field you read from the buffer is a promise that the datagram is long enough for it, and C doesn't check that promise: reading past the received length reads what an earlier datagram left in the buffer, or past the buffer. Compare first, then read.
+
+Two traps. Subtracting a header size from a length held in =size_t= wraps around when the datagram is shorter than the header: 10 - 16 is close to 2^64, and every "is there enough left" check that follows passes. And comparing a signed length with an unsigned size converts the signed one, so -1 passes as the largest possible length; =-Wextra= (via =-Wsign-compare=) warns about it.
+
+#+begin_src c
+/* a record of a 4-byte id followed by readings of 2 bytes each */
+ssize_t n = recv(sock, buf, sizeof buf, 0);
+if (n < 4) return;                       /* error, or too short for the id */
+size_t count = ((size_t)n - 4) / 2;
+#+end_src
+
+=-fsanitize=address,undefined= turns an out-of-bounds read into an immediate report with a line number.
+
+Reading: [[https://beej.us/guide/bgnet/html/#recvman][Beej's Guide 9.18: recv(), recvfrom()]], [[https://clang.llvm.org/docs/AddressSanitizer.html][AddressSanitizer]].
+
+* Large buffers
+:PROPERTIES:
+:CUSTOM_ID: large-buffers
+:END:
+
+A local array lives on the stack, which is 8 MB at most by default on Linux and much less in threads. An array of a megabyte or more inside a function can crash the program at its first use, often far from the declaration. Make such an array =static=, or allocate it once with =calloc=, which also sets every byte to zero, and keep the pointer for as long as it is needed.
+
+#+begin_src c
+double *samples = calloc(1u << 20, sizeof *samples);   /* 8 MB of zeros */
+if (!samples) { perror("calloc"); return 1; }
+#+end_src
+
+Reading: [[https://en.cppreference.com/w/c/memory/calloc][calloc on cppreference.com]].
+
+* Memory that grows
+:PROPERTIES:
+:CUSTOM_ID: growing-memory
+:END:
+
+An array with a fixed size can't grow; a block from =malloc= can, with =realloc=, which returns a larger block with the old contents copied over, possibly at a new address. If it fails it returns =NULL= and leaves the old block alone, so assign its result to a temporary first. Every pointer into the old block is invalid after a successful =realloc=, and if positions in the block depend on its size (a ring buffer indexed modulo the size), the contents have to be moved to their new places.
+
+#+begin_src c
+double *bigger = realloc(readings, 2 * capacity * sizeof *bigger);
+if (bigger != NULL) { readings = bigger; capacity *= 2; }
+#+end_src
+
+Reading: [[https://man7.org/linux/man-pages/man3/malloc.3.html][malloc(3)]].
+
+* Exit status
+:PROPERTIES:
+:CUSTOM_ID: exit-status
+:END:
+
+A program tells whoever started it how things went through its exit status: 0 for success, anything from 1 to 255 for failure. =return n;= from =main= and =exit(n)= both end the program with status =n= and both flush the stdio buffers first. A process killed by a signal (a crash, for example) has no exit status; the suite reports it as "was killed by SIGSEGV" and the like.
+
+In the shell, =echo $?= right after a command shows its status.
+
+Reading: [[https://man7.org/linux/man-pages/man3/exit.3.html][exit(3)]].

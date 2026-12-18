@@ -1,0 +1,97 @@
+#+title: 5.4 Receiver: growing the window
+#+startup: showall
+
+Your sender now marks the last packet the limit allows with the LIMITED flag ([[file:5.3-sender-the-limited-flag.org][chapter 5.3]]). This group is the receiver's answer: when such a packet arrives, the receiver doubles its window and announces the larger limit at once. And the larger window has to be real. All cases test the receiver (=[testee: recv]=).
+
+| Case  | Title                                       |
+|-------+---------------------------------------------|
+| 5.4.1 | a LIMITED packet doubles the receiver's window |
+| 5.4.2 | the grown window really has room            |
+
+* What changes in the protocol, and why
+
+A receiver that sees LIMITED on a DATA packet, while its application keeps up with reading, doubles its window and sends an ACK with the new limit right away ([[file:../../SPEC.org::*8. Flow control][SPEC 8]]). The reference stops doubling at 131072 packets.
+
+"While its application keeps up" is what makes the flag meaningful. If the application is slow, data is piling up, and a larger window would only make the pile bigger. Your receiver writes each packet as soon as it is in order, so for it the application always keeps up.
+
+"Right away" matters because a sender that has set LIMITED sits idle until an ACK with a higher limit arrives.
+
+And announcing a limit is a promise: every packet below it that arrives will be kept ([[file:../../SPEC.org::*6.1 What the receiver does with a DATA packet][SPEC 6.1]]). A receiver that only changes the number in its ACKs breaks that promise as soon as the sender uses the new space.
+
+#+begin_example
+  your receiver                               the suite as sender
+  window 1024, read up to 1023
+  limit = 1023 + 1024 = 2047  <------------   DATA seq=1023 flags=LIMITED
+  window 2048
+  limit = 1023 + 2048 = 3071  ------------>   ACK cum=1024 limit=3071  (at once)
+                              <------------   DATA seq=3070             (far ahead)
+  kept: 3070 is before 3071   ------------>   ACK cum=1024 ... bitmap with seq 3070 set
+#+end_example
+
+A receiver that ignores the flag only moves the limit by the one packet it read:
+
+#+begin_example
+5.4.1  FAIL  a LIMITED packet doubles the receiver's window  [testee: recv]
+  the limit went from 2047 to 2048 after a LIMITED packet, expected at least 3071
+  Your program should have: announced a limit at least 1024 higher within 300 ms of a packet with
+                            the LIMITED flag.
+  next: a DATA packet with the LIMITED flag says the sender is held back by your limit: if the
+        application keeps up with reading, double the window and send an ACK with the new limit
+        right away (spec 8)
+  ...
+  |     54.8 ms  you sent      ACK       conn_id=5eed1234 cum=1023 limit=2047 ack_txn=1022 ack_delay=2192us nbits=0
+  |    205.0 ms  you received  DATA      conn_id=5eed1234 seq=1023 txn=1023 flags=LIMITED +5 bytes
+  |    207.2 ms  you sent      ACK       conn_id=5eed1234 cum=1024 limit=2048 ack_txn=1023 ack_delay=2100us nbits=0
+#+end_example
+
+* What your program has to do now
+
+When a DATA packet with LIMITED arrives and isn't ignored, the window doubles, up to a maximum of your choice of at least 2048. The ACK for that packet goes out at once and announces the new limit.
+
+In case 5.4.2 the suite then sends the last packet the new limit allows, about 2000 packets ahead of cum. Your receiver keeps it, and its ACK shows it in the bitmap like any early packet.
+
+The rules of chapter 5.1 still hold: the limit never moves backward and is never more than one window past cum, with the current window.
+
+* Where it lands in your code
+
+The window stops being fixed and changes where your receiver looks at the flags of an incoming DATA packet. Whatever decides "send an ACK now" since stage 3 gets one more reason.
+
+The real work may be in keeping early packets. Your receiver must be able to keep every packet below the limit it announces, so the room for early packets has to grow with the window, or be large enough from the start for the largest window you allow. If the place of a seq depends on the size of that room, it has to stay correct when the size changes while packets are held.
+
+* The first step
+
+Case 5.4.1 only looks at the number in the ACK: double the window when a packet with LIMITED arrives, and send an ACK right then. Real room is the next case.
+
+* C you'll need
+
+*Memory that grows.* =realloc= gives a larger block with the old contents copied, possibly at a new address. Two traps: on failure it returns =NULL= and keeps the old block, so don't assign it straight to your only pointer; and every pointer into the old block is invalid afterwards. If a seq's place depends on the size, positions change with the size, and moving the contents is your job. See [[file:../c-notes.org::#growing-memory][C notes: memory that grows]].
+
+#+begin_src c
+/* a list of readings that doubles when it is full */
+double *bigger = realloc(readings, 2 * capacity * sizeof *bigger);
+if (bigger == NULL) { /* keep using the old 'readings' */ }
+else { readings = bigger; capacity *= 2; }
+#+end_src
+
+The alternative is allocating for the largest window once: 131072 packets of 1456 bytes are about 190 MB. A smaller maximum is legal; the suite needs at least 2048.
+
+Free reading: [[https://man7.org/linux/man-pages/man3/malloc.3.html][malloc(3)]] and [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6.2.2][RFC 9293 3.8.6.2.2: Receiver's Algorithm, When to Send a Window Update]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =the limit went from 2047 to 2048 after a LIMITED packet, expected at least 3071= | The flag isn't looked at, or the limit uses the old window. | The handling of the flags; the computation of the limit. |
+| =the limit went from 2047 to 2047 after a LIMITED packet, expected at least 3071= | The ACK waits for the usual reasons instead of going out at once. | The decision to send an ACK at once. |
+| =no ACK that shows seq=3070 as received within 200 ms, only ACKs with cum=1024 txn=1024= | The far packet is dropped as if the old limit still applied. | The check that decides whether to keep a packet; the room for early packets. |
+| =an ACK has limit=4095 with cum=1024: more than 1024 packets, although nothing asked for a bigger window= (in 5.1.2) | The window grows without a LIMITED packet. | The condition for doubling. |
+| =testee 'recv' was killed by SIGSEGV= | A packet was stored beyond the end of the room. | How a seq is turned into a place. |
+
+Messages with numbers are shown as a typical run prints them.
+
+* Questions for when the group is green
+
+- Why should the window not grow when the application is slow to read?
+- A sender may set LIMITED again before the larger limit reaches it. Should the window double each time?
+- Why double instead of growing by a fixed number of packets?
+- The window never shrinks in farpipe. What would a receiver need to do to give memory back?

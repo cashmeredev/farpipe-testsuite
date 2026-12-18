@@ -1,0 +1,121 @@
+#+title: 8.1 Receiver: answering a PROBE
+#+startup: showall
+
+Until now every DATA packet carried at most 1200 bytes of payload. This stage lets a connection find out whether the path carries more, and use it. One side sends a test packet of a given size, and the other reports that it arrived. This group builds the answer: the suite sends your receiver PROBEs of various sizes and checks the PROBE_ACK that comes back. All cases test the receiver (=[testee: recv]=).
+
+|  Case | Title                                                          |
+|-------+----------------------------------------------------------------|
+| 8.1.1 | a PROBE gets a PROBE_ACK                                       |
+| 8.1.2 | the PROBE_ACK is a bare header                                 |
+| 8.1.3 | the PROBE_ACK's seq is the size that arrived                   |
+| 8.1.4 | the PROBE_ACK reports what arrived, not what the header claims |
+| 8.1.5 | every size from 1 to 1456 is answered                          |
+
+* What changes in the protocol, and why
+
+Every link has a largest packet it can carry, its MTU (maximum transmission unit); on Ethernet, 1500 bytes for the whole IP packet. A farpipe packet pays 20 bytes for the IPv4 header and 8 for UDP on top of its own 16, which leaves 1500 - 20 - 8 - 16 = 1456 bytes of payload: the protocol's maximum. The starting size of 1200 fits a 1280-byte path, the smallest MTU IPv6 allows, so it gets through practically anywhere ([[file:../../SPEC.org::*11. Path MTU probing][SPEC 11]]).
+
+A packet too large for a link, with the IP "don't fragment" bit set, is dropped, and the ICMP message that should say so is often swallowed by firewalls. farpipe sets the bit and doesn't rely on the message: a side that wants to know whether a size gets through tries it.
+
+The test packet is the PROBE, type 5 ([[file:../../SPEC.org::*3.3 PROBE and PROBE_ACK][SPEC 3.3]]): a header whose seq holds the size being tested, followed by that many zero bytes. It carries no stream data, so losing it costs nothing. The answer is the PROBE_ACK, type 6: a bare 16-byte header whose seq is the number of bytes that arrived after the PROBE's header, with version 1, the connection's conn_id, and zeros in flags, reserved, and txn.
+
+#+begin_example
+ PROBE (from the peer)                     PROBE_ACK (your answer)
+ offset  size  field                       offset  size  field
+    0      1   version    1                   0      1   version    1
+    1      1   type       5                   1      1   type       6
+    2      1   flags      0                   2      1   flags      0
+    3      1   reserved   0                   3      1   reserved   0
+    4      4   conn_id                        4      4   conn_id    the connection's
+    8      4   seq        size being tested   8      4   seq        bytes that arrived after the header
+   12      4   txn        0                  12      4   txn        0
+   16   1300   zeros                         --
+   1316 bytes in all                         16 bytes in all
+#+end_example
+
+For conn_id =5eed1234= and 1300 bytes after the header, the PROBE_ACK is:
+
+#+begin_example
+01 06 00 00  5e ed 12 34  00 00 05 14  00 00 00 00
+#+end_example
+
+The answer is small, so it gets back over any path. And it reports the size that arrived, not the PROBE's seq: the header says what the sender meant to test, the datagram's length says what got through, and only the second is evidence.
+
+A correct exchange from case 8.1.5 (the reference also sends a PROBE of its own; your receiver needn't):
+
+#+begin_example
+     7.2 ms  you received  PROBE     conn_id=5eed1234 seq=1200 txn=0 +1200 bytes
+     7.3 ms  you sent      PROBE_ACK conn_id=5eed1234 seq=1200 txn=0
+     7.4 ms  you received  PROBE     conn_id=5eed1234 seq=1456 txn=0 +1456 bytes
+     7.4 ms  you sent      PROBE_ACK conn_id=5eed1234 seq=1456 txn=0
+#+end_example
+
+A receiver that doesn't answer PROBEs stops at the first case:
+
+#+begin_example
+8.1.1  FAIL  a PROBE gets a PROBE_ACK  [testee: recv]
+  no PROBE_ACK within 200 ms for a PROBE with 1300 bytes after the header
+  Your program should have: answered the PROBE with 1300 bytes with a PROBE_ACK within 200 ms.
+  next: answer every PROBE (type 5) with a PROBE_ACK (type 6): a 16-byte header with the
+        connection's conn_id, sent back to the address the PROBE came from; read with room for 16 +
+        1456 bytes so a large PROBE arrives whole (spec 3.3, 11)
+  ...
+  |     13.0 ms  you received  SYN       conn_id=5eed1234
+  |     13.1 ms  you sent      SYNACK    conn_id=5eed1234
+  |     13.1 ms  you received  PROBE     conn_id=5eed1234 seq=1300 txn=0 +1300 bytes
+#+end_example
+
+* What your program has to do now
+
+Once the connection is open, a PROBE from the peer with the connection's conn_id gets a PROBE_ACK right away. A PROBE that [[file:../../SPEC.org::*2.1 Packets to ignore][SPEC 2.1]] says to ignore is ignored like any other packet.
+
+The PROBE_ACK is exactly 16 bytes, and its seq is the length of the datagram that arrived minus 16, not the PROBE's own seq. Case 8.1.4 makes the two disagree. Every size from 1 to 1456 gets its answer.
+
+A PROBE has nothing to do with the stream: it doesn't move cum, doesn't change the highest txn the ACKs report, isn't written to stdout, and gets no ACK.
+
+* Where it lands in your code
+
+The place where your receiver handles each packet after the handshake by its type gets one more type. The PROBE_ACK is a bare header like the SYNACK, built by the same code that turns header fields into bytes. The checks of version, conn_id and the peer's address apply to PROBEs as to DATA.
+
+The size to report is the length the receive call returned, minus the header, so it has to be available where the PROBE is answered. The receive buffer must hold at least 16 + 1456 bytes.
+
+* The first step
+
+Run =fpt next 8=. Case 8.1.1 only needs any PROBE_ACK to come back; even a 16-byte header with the wrong seq passes.
+
+* C you'll need
+
+*The length that arrived.* The return value of =recv= or =recvfrom= is the size of the datagram, as long as it fit into the buffer (see [[file:../c-notes.org::#datagram-sizes][C notes: datagram sizes]]). It is an =ssize_t=, -1 on an error. Subtract the header only after checking the datagram is at least a header long: on a =size_t=, 10 - 16 is close to 2^64.
+
+#+begin_src c
+ssize_t n = recv(sock, buf, sizeof buf, 0);   /* a reading with a 4-byte prefix */
+if (n >= 4) {
+  size_t body = (size_t)n - 4;               /* subtract only after the check */
+}
+#+end_src
+
+Free reading: [[https://beej.us/guide/bgnet/html/#recvman][Beej's Guide 9.18: recv(), recvfrom()]].
+
+*A number in the header.* The size goes into seq in network byte order. See [[file:../c-notes.org::#byte-order][C notes: numbers in network byte order]].
+
+*Sending exactly 16 bytes.* The length passed to =send= or =sendto= decides the datagram's size. Passing the length of the PROBE that arrived sends the padding back. Free reading: [[https://beej.us/guide/bgnet/html/#sendtorecv][Beej's Guide 5.8: sendto() and recvfrom()]].
+
+For background, [[https://www.rfc-editor.org/rfc/rfc8899.html#section-1.3][RFC 8899, section 1.3]] explains why datagram protocols search for the path's size themselves.
+
+* Why it breaks
+
+| What the suite says                                                                       | Usual cause                                                         | Where to look                                |
+|-------------------------------------------------------------------------------------------+---------------------------------------------------------------------+----------------------------------------------|
+| =no PROBE_ACK within 200 ms for a PROBE with 1300 bytes after the header=                 | Type 5 isn't handled and the PROBE is dropped like an unknown type. | Where packets are handled by type.           |
+| =testee 'recv' was killed by SIGSEGV=                                                     | The PROBE is handled like DATA, its seq used as a stream position.  | Where packets are handled by type.           |
+| =the PROBE_ACK is 1316 bytes long, expected 16=                                           | The answer is sent with the length of the PROBE.                    | The send call for the PROBE_ACK.             |
+| =the PROBE_ACK has seq=335872000, expected 1300 (it holds 1300 in the wrong byte order)=  | seq is written without conversion to network byte order.            | The code that writes seq into the header.    |
+| =the PROBE_ACK has seq=1400, expected 1000, the number of bytes that arrived=             | The PROBE's own seq is copied into the answer.                      | Where the size for the answer is taken from. |
+| =the PROBE_ACK for 1455 bytes has seq=1384= (in 8.1.5; the numbers depend on your buffer) | The receive buffer is smaller than 1472 bytes.                      | The size of the receive buffer.              |
+
+* Questions for when the group is green
+
+- On a real path, when could the length that arrived differ from the PROBE's seq?
+- Why is the answer small when the PROBE was large? What would a large answer prove, and about which direction?
+- What would losing a PROBE cost if it carried part of the stream?
+- How much payload would fit a 1500-byte path over IPv6, whose header is 40 bytes?

@@ -1,0 +1,113 @@
+#+title: 9.2 Echo program: when the echo can't go out
+#+startup: showall
+
+In this group the suite stops accepting the echo but keeps sending. The right answer is to stop taking more, so that the flow control of stage 5 makes the suite wait, while the connection keeps being served. All cases test the echo program (=[testee: echo]=).
+
+|  Case | Title                                                      |
+|-------+------------------------------------------------------------|
+| 9.2.1 | while the echo can't go out, the program stops taking more |
+| 9.2.2 | while it's stuck, it still answers a PROBE                 |
+| 9.2.3 | once the echo can go out again, everything comes through   |
+
+* What changes in the protocol, and why
+
+Nothing changes in the packets; this group is about how flow control ([[file:../../SPEC.org::*8. Flow control][SPEC 8]]) reaches through a program. The limit a receiver announces is the seq of the first packet its application hasn't fully read yet, plus its window. It moves when the application reads, not when packets arrive.
+
+Here the suite holds its own limit at 1024, so the echo program can send back 1024 packets and then has to stop. The suite meanwhile keeps sending, up to 8000 full packets. If the echo program keeps reading anyway, it has to keep that input somewhere, its limit keeps moving, the suite sends more, and its memory grows with every packet.
+
+The way out is a chain of waiting that runs backwards along the data's path. The echo can't be sent, so the program stops reading once it holds as much unsent echo as it is willing to keep. Unread data piles up in the receiving side of your protocol code, up to its window. The limit stops moving, and the suite waits. Nothing is lost and nothing grows without bound. This is called backpressure; TCP does the same when a program stops reading a socket.
+
+#+begin_example
+ the suite --DATA--> [ your receiving side ] --read--> [ echo program ] --send--> [ your sending side ] --DATA--> the suite
+     ^                    fills up to                  stops reading               can't send: the suite's
+     |                    its window                   when its own                limit is held at 1024
+     |                         |                       buffer is full
+     +---- limit stops moving -+
+#+end_example
+
+While this stands still, the connection still has to be served: packets get ACKed, keepalives go out, and a PROBE is answered ([[file:../../SPEC.org::*11. Path MTU probing][SPEC 11]]); case 9.2.2 sends one during the standstill. In 9.2.3 the suite raises its limit, and everything has to move again until all 9.6 MB come back.
+
+A correct run of case 9.2.1 at the standstill: cum keeps rising, the limit stays at 3511:
+
+#+begin_example
+    68.0 ms  you sent      DATA      conn_id=5eed1234 seq=1023 txn=1023 +1200 bytes
+     ...
+   137.8 ms  you sent      ACK       conn_id=5eed1234 cum=2520 limit=3511 ack_txn=2519 ack_delay=0us nbits=0
+   139.2 ms  you sent      ACK       conn_id=5eed1234 cum=2560 limit=3511 ack_txn=2559 ack_delay=0us nbits=0
+#+end_example
+
+An echo program that keeps reading and buffers without bound stops here:
+
+#+begin_example
+9.2.1  FAIL  while the echo can't go out, the program stops taking more  [testee: echo]
+  the testee's limit went up to 9024 although it can't send the echo on
+  Your program should have: stopped reading once its echo was held up, so its limit stopped well
+                            below 6000.
+  next: when what you read can't be sent on, stop reading from the connection: then the limit you
+        announce stops moving, and the peer has to wait instead of filling your memory (spec 8)
+  ...
+  |    156.8 ms  you sent      ACK       conn_id=5eed1234 cum=2560 limit=3583 ack_txn=2559 ack_delay=0us nbits=0
+  |    156.8 ms  you sent      ACK       conn_id=5eed1234 cum=2560 limit=3584 ack_txn=2559 ack_delay=4us nbits=0
+  |    157.9 ms  you received  DATA      conn_id=5eed1234 seq=2560 txn=2560 +1200 bytes
+#+end_example
+
+* What your program has to do now
+
+The echo program holds at most a bounded amount of input that it has read but not yet sent back. The bound is yours to choose; a megabyte is plenty. At the bound it doesn't read from the connection; as soon as some of it has been handed to the sending side, it reads again.
+
+Data that has arrived but hasn't been read stays in the receiving side, up to the window, and the limit in ACKs follows what the program has read, not what has arrived. The suite checks that the limit stays well below 6000 while its own stands at 1024.
+
+The sending side sends nothing past the suite's limit: no more than 1024 packets' worth of echo while the limit stands.
+
+While the program reads and sends nothing, the connection is served all the same: packets are processed and ACKed, PROBEs answered, timers fire.
+
+When the suite raises its limit, the held echo goes out, the program reads again, and the moving limit is announced in an ACK ([[file:../../SPEC.org::*8. Flow control][SPEC 8]] asks for one after every 64 packets read), so the waiting suite finds out. The whole stream comes back and the program exits with status 0.
+
+* Where it lands in your code
+
+In the echo program, what matters is the decision whether to read from the connection now. Until now it was always yes; now it depends on how much echo is waiting to be sent.
+
+In your protocol code, look at how the receiving side computes the limit: it has to follow what the program has actually read, which differs from cum as soon as the program stops reading. Arrived data that isn't read has to stay where it is.
+
+Most important is what the echo program waits for. If a wait for room to send stops everything else, the program stops answering while stuck, and 9.2.2 fails. Whatever it waits for has to end also when a packet arrives or a timer of the connection is due.
+
+* The first step
+
+Case 9.2.1 checks that the announced limit stops moving while the echo can't go out, and that no echo goes past the suite's limit. A bound on the program's buffer and a limit that follows what was read are enough.
+
+* C you'll need
+
+*A bounded buffer.* Data waiting between reading and writing needs a place of fixed size, checked for room before reading into it. Two common forms: an array with a count of bytes in use, where sent bytes are removed from the front with =memmove=; and a ring buffer, where read and write positions chase each other and nothing moves. The array is simpler and fast enough here.
+
+#+begin_src c
+/* a print queue of at most 4096 bytes: accept a job only if it fits */
+char queue[4096];
+size_t used = 0;
+if (job_len <= sizeof queue - used) {
+  memcpy(queue + used, job, job_len);
+  used += job_len;
+}
+/* later, after printing the first 'done' bytes: */
+memmove(queue, queue + done, used - done);
+used -= done;
+#+end_src
+
+=memmove=, not =memcpy=, because source and destination overlap. See [[https://en.cppreference.com/w/c/string/byte/memmove][memmove on cppreference.com]].
+
+*Waiting without stopping everything.* A wait with =poll= on the socket, with a timeout at the connection's next deadline, wakes for both packets and timers. See [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]], [[https://beej.us/guide/bgnet/html/#blocking][Beej's Guide 7.1: Blocking]], and [[https://beej.us/guide/bgnet/html/#poll][Beej's Guide 7.2: poll(), synchronous I/O multiplexing]].
+
+* Why it breaks
+
+| What the suite says                                                                                            | Usual cause                                                                               | Where to look                                             |
+|----------------------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------+-----------------------------------------------------------|
+| =the testee's limit went up to 9024 although it can't send the echo on=                                        | The echo program reads whatever arrives and buffers it without a bound.                   | The decision whether to read now.                         |
+| =the testee's limit went up to 9024 although it can't send the echo on= (with a bounded buffer in the program) | The receiving side computes the limit from cum instead of from what the program has read. | Where the limit for the ACK is computed.                  |
+| =1800000 bytes of echo arrived while the suite's limit was 1024 packets= (the number varies)                   | The sending side ignores the peer's limit when the program hands over more.               | The check against the peer's limit.                       |
+| =no PROBE_ACK within 200 ms for a PROBE with 1300 bytes after the header= (in 9.2.2)                           | While stuck, the program waits in a way that stops it from processing packets.            | What the echo program waits for while it can't send.      |
+| =after 15 s the testee has ACKed 3511 of 8000 packets and its limit is 3511= (in 9.2.3; the numbers vary)      | The program doesn't resume reading, or the moving limit is never announced.               | The decision to read; the ACK after the program has read. |
+
+* Questions for when the group is green
+
+- Follow the chain from the suite's held limit to its stalled sending: which buffer fills first, which next?
+- What does the size of the echo program's own buffer change about the behaviour, and what not?
+- While stuck, which work of the protocol still has to happen, and what makes it happen?

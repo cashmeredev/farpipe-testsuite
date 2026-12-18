@@ -1,0 +1,196 @@
+#+title: farpipe-testsuite
+
+#+begin_quote
+*Learning project. Not for production use.*
+
+farpipe is a made-up protocol, not a standard. SPEC.org and this test suite were written with the help of LLMs so that I could learn C network programming against them. They have not been reviewed, may be wrong or incomplete, and passing the suite says nothing about whether an implementation is correct or safe. Do not use the protocol, the suite or anything built against it in production.
+#+end_quote
+
+A conformance test suite for implementations of the farpipe protocol, modeled on the Autobahn test suite for WebSocket: numbered cases grouped by feature, runnable one at a time or all at once, with a report that shows exactly what went over the wire.
+
+The suite doesn't link against your code. It launches your programs and talks to them over real sockets, so it doesn't care how they're written.
+
+- [[file:SPEC.org][SPEC.org]] describes the protocol. The cases test against it.
+- [[file:guide/README.org][guide/]] has one chapter per group of cases (2.1, 2.2, ...). =guide/README.org= lists the chapters and describes how to work with the suite; =guide/build-html= turns the guide and SPEC.org into one HTML page.
+
+* Running it
+
+You need Python 3.11 or newer and nothing else.
+
+#+begin_src sh
+./fpt next                  # run in order, stop at the first case that fails, and explain it
+./fpt next 2                # the same for stage 2 only
+./fpt next 0.3              # an optional group runs only when it is named
+./fpt list                  # every case with its number, and the count per stage
+./fpt show 1.2.3            # what a case does and what it expects
+./fpt show 2.1              # a group: spec sections, guide chapter, free reading
+./fpt run                   # everything the config selects
+./fpt run 1                 # one stage
+./fpt run 1.2               # one group
+./fpt run 1.2.3 1.2.7       # individual cases
+./fpt run '0.*' -v          # globs work too (quote them); -v prints the log for failed cases
+./fpt run --skip-slow       # skip cases that take several seconds
+#+end_src
+
+=fpt run= and =fpt next= exit with status 1 if any case failed, so they drop right into a Makefile.
+
+=fpt next= is the command to work with: run it, fix what it reports, run it again. It runs the selected cases in order, quietly, and stops at the first one that fails. The order of the ids is the order of the steps; each case adds one behaviour to what the cases before it need. It prints one line with the number of cases that passed before the failure, and then only that case:
+
+#+begin_example
+2 cases passed (2.1.1 to 2.1.2), then 2.1.3 fails.
+
+2.1.3  FAIL  the ACK says cum=1 once seq 0 has arrived  [testee: recv]
+  the ACK says cum=0, expected 1
+  Your program should have: said cum=1 in the ACK, because seq 0 has arrived and seq 1 is the first
+                            one missing.
+  next: cum is the first seq still missing: seq 0 has arrived, so the ACK says cum=1 (spec 6.3)
+  test: ~/farpipe-testsuite/fptest/cases/s2_stop_and_wait.py:271 in ack_cum()
+  spec: 6.3 What the ACK says (SPEC.org)
+  guide: ~/farpipe-testsuite/guide/2-stop-and-wait/2.1-receiver-acknowledging-data.org
+  reading: fpt show 2.1
+
+  log (times since the case started):
+  |      0.5 ms                (starting testee: ./build/fp_recv 40417)
+  |      9.0 ms  you received  SYN       conn_id=5eed1234
+  |      9.2 ms  you sent      SYNACK    conn_id=5eed1234
+  |      9.3 ms  you received  DATA      conn_id=5eed1234 seq=0 txn=0 +5 bytes
+  |      9.4 ms  you sent      ACK       conn_id=5eed1234 cum=0 limit=1024 ack_txn=0 ack_delay=12us nbits=0
+#+end_example
+
+- The first line under the case is what went wrong.
+- "Your program should have" says what your program was expected to do at that point.
+- =next:= names the smallest step that gets you closer.
+- =test:= is the line in the suite's source with the check that failed. Open it to read exactly what the case expects.
+- =spec:= and =guide:= point to the section of SPEC.org and the chapter of the guide; =reading:= names the command that lists the group's free reading.
+- The log is written from your program's point of view: "you received" is what the suite sent to your program, "you sent" is what your program sent. Without =-v=, =fpt next= prints the last 30 lines of it, and the end of what your program wrote to stderr.
+
+=fpt run= prints every case. A case that fails gets the same explanation as in =fpt next=, and =-v= adds the log.
+
+Some groups are optional: later stages don't need them (for example 0.3, a TCP server for several clients at once). =fpt list= and =fpt run= mark them "(optional)". =fpt next= leaves them out when it runs a whole stage or everything, says so in one line, and runs them only when they are named by their own id: =fpt next 0.3=.
+
+Every =fpt run= writes =reports/index.html= and =reports/report.json= next to the config file. For each case the report has its description, the result with the same explanation, and the decoded log of every packet.
+
+Cases marked "(slow)" take up to a minute each. =--skip-slow= leaves them out; where a slow case sees no reaction at all, it gives up after a few seconds.
+
+* Configuration
+
+The suite reads =fptest.toml= from the current directory, or whatever file you pass with =-c=. Keep it in the project you're testing and run the suite from there:
+
+#+begin_src sh
+cd ~/src/my-farpipe
+~/src/farpipe-testsuite/fpt run 1
+#+end_src
+
+The file tells the suite how to launch your programs. Commands run in the config file's directory, and the suite fills in ={port}=, ={port2}=, ={host}=, and ={rate}=.
+
+#+begin_src toml
+[testee]
+tcp_echo = ["./build/tcp_echo", "{port}"]
+udp_echo = ["./build/udp_echo", "{port}"]
+recv     = ["./build/fp_recv", "{port}"]
+send     = ["./build/fp_send", "{host}", "{port}"]
+send_fixed = ["./build/fp_send", "--rate", "{rate}", "{host}", "{port}"]
+send_stats = ["./build/fp_send", "--stats", "{host}", "{port}"]
+echo       = ["./build/fp_echo", "{port}"]
+echo2      = ["./build/fp_echo2", "{port}", "{port2}"]
+
+[run]
+cases = ["*"]            # what a bare "fpt run" selects
+exclude-cases = []       # for example ["1.2.15"] or a whole group, ["0.3"]
+outdir = "reports"
+#+end_src
+
+Leaving a role out isn't an error. Its cases are reported as SKIP, so the file can grow along with the stages.
+
+[[file:fptest.example.toml][fptest.example.toml]] is a copy you can start from.
+
+* What the suite expects from a testee
+
+| Role       | Launched as             | What it does                                            |
+|------------+-------------------------+---------------------------------------------------------|
+| =tcp_echo= | =tcp_echo <port>=       | TCP server that sends back whatever it receives         |
+| =udp_echo= | =udp_echo <port>=       | UDP server that sends every datagram back to its sender |
+| =recv=     | =fp_recv <port>=        | farpipe server: accepts one connection                  |
+| =send=     | =fp_send <host> <port>= | farpipe client: opens a connection                      |
+| =send_fixed= | =fp_send --rate <bits/s> <host> <port>= | the same client, paced at a fixed rate (stage 6) |
+| =send_stats= | =fp_send --stats <host> <port>= | the same client, printing a line of statistics to stderr (stage 9) |
+| =echo=     | =fp_echo <port>=        | farpipe server that sends back what it receives (stage 9) |
+| =echo2=    | =fp_echo2 <port> <port2>= | the same on two ports from one loop (stage 9)         |
+
+You can name the programs anything you like. Only the arguments matter. What =recv= and =send= are expected to do grows from stage to stage; the cases and the chapters in =guide/= spell it out.
+
+These apply to all of them:
+
+- The suite uses =127.0.0.1=. A server is free to bind to all addresses.
+- A server keeps running until the suite stops it with SIGTERM.
+- Anything a testee prints to stderr shows up in the report.
+- A testee that's killed by a signal (a crash) fails the case.
+- Every testee is started with a limit of 256 open files, 2 GB of memory, and 1 GB of output on stdout and stderr. A testee that goes past one of them gets an error or a signal and fails the case instead of taking your machine down.
+
+The suite guards itself as well. A case fails once the testee has sent it more than 256 MB or a million datagrams, which is far more than any case needs, and an echo that comes back longer than what was sent fails on the spot. A testee stuck in a loop costs a failed case, not your RAM.
+
+Two of these limits can be changed in the =[run]= section:
+
+#+begin_src toml
+[run]
+testee-memory-mb = 2048   # 0 turns the memory limit off, which AddressSanitizer (-fsanitize=address) needs
+max-received-mb = 256
+#+end_src
+
+* Results
+
+| Status | Meaning                                                                   |
+|--------+---------------------------------------------------------------------------|
+| PASS   | the testee did what the case expects                                      |
+| FAIL   | it didn't; the line under the case says what was expected and what happened |
+| SKIP   | the case's testee role isn't configured                                   |
+| ERROR  | the suite itself broke, which is a bug in the suite                       |
+
+Cases that measure timing accept a range, and the case description (=fpt show=) says what it is.
+
+* Layout
+
+| Path                | What                                                |
+|---------------------+-----------------------------------------------------|
+| =fpt=               | the command                                         |
+| =fptest/cases/=     | the cases, one file per stage                       |
+| =fptest/registry.py= | =group= and =case=, how cases are declared         |
+| =fptest/wire.py=    | packet encoding and decoding                        |
+| =fptest/harness.py= | testee processes, sockets, wire log                 |
+| =fptest/peer.py=    | the suite's end of a connection                     |
+| =fptest/link.py=    | the bottleneck link for the rate cases              |
+| =SPEC.org=          | the protocol                                        |
+| =guide/=            | one chapter per group of cases; contents and how to work in =guide/README.org= |
+
+* Writing cases
+
+A stage is one file in =fptest/cases/=. It declares its groups, then its cases:
+
+#+begin_src python
+from ..harness import Fail, next_step
+from ..registry import case, group
+
+group("2", "Stop-and-wait")
+group("2.1", "Receiver: acknowledging data",
+      chapter="guide/2-stop-and-wait/2.1-receiver-acknowledging-data.org",
+      spec="3.2, 6.2, 6.3",
+      reading=[("Beej's Guide 3.2: Byte Order", "https://beej.us/guide/bgnet/html/#byte-order")])
+
+@case("2.1.3", "the ACK says cum=1 once seq 0 has arrived", role="recv", spec="6.3",
+      next="cum is the first seq still missing: seq 0 has arrived, so the ACK says cum=1 (spec 6.3)",
+      should="said cum=1 in the ACK, because seq 0 has arrived and seq 1 is the first one missing")
+def ack_cum(t):
+    """The suite sends DATA seq 0. The ACK must report cum=1."""
+    ...
+    t.check(ack.cum == 1, f"the ACK says cum={ack.cum}, expected 1")
+#+end_src
+
+- A group's title names the role it tests ("Receiver: ...", "Sender: ..."). All cases of a group use that role. =chapter= is the guide chapter, =spec= the SPEC.org sections, =reading= free material as (title, URL) pairs. =fpt show 2.1= prints them.
+- =optional=True= marks a group that no later case depends on. =fpt next= skips it unless a pattern names the group itself ("0.3", "0.3.2"); =fpt run= runs it like any other.
+- Ids sort numerically and that is the order =fpt next= runs them in. Each case adds one behaviour to what the cases before it need.
+- Every failure explains itself with three texts. The message (first argument of =t.check= or =Fail=) says what was observed. =should= completes the sentence "Your program should have: ..." from the program's point of view. =next= names the smallest missing behaviour and the spec section. Write all three without names from any particular implementation: describe behaviour.
+- =t.check(condition, message, next=None, should=None)= and =Fail(message, next=None, should=None)= carry their own texts. A failure without them takes those of the innermost =with next_step(next, should):= block around it, and then the defaults given to =@case=.
+- A helper that several stages share (such as =get_stream= in stage 2) attaches only hints that read correctly in every stage that uses it, or takes them as arguments (=incomplete=, =mismatch=), so a failure in a later stage never shows an earlier stage's step.
+- The =test:= line comes from the traceback: the innermost frame in =fptest/cases/= is the failed check, and when that is a helper the case function's own line is added. Nothing has to be declared for it.
+- =slow=True= marks a case that can take more than a few seconds. Such a case should give up early when the program sends nothing at all.
+

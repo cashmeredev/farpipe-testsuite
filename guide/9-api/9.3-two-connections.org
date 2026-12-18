@@ -1,0 +1,123 @@
+#+title: 9.3 Two-port echo program: one loop for two connections
+#+startup: showall
+
+The echo program of chapters 9.1 and 9.2 served one connection. The second echo program serves two, on two ports, from one loop in one thread. Each connection works like the echo before; what is new is that neither may hold up the other, both keep their timers, and the loop sleeps when there is nothing to do. All cases test this program (=[testee: echo2]=).
+
+|  Case | Title                                      |
+|-------+--------------------------------------------|
+| 9.3.1 | both ports accept a connection             |
+| 9.3.2 | a line on the first connection comes back  |
+| 9.3.3 | both connections echo, turn by turn        |
+| 9.3.4 | both connections keep their timers         |
+| 9.3.5 | the loop sleeps when there's nothing to do |
+
+The suite starts the program as =echo2= with two arguments, the two ports; =fptest.example.toml= has the line.
+
+* What changes in the protocol, and why
+
+Nothing changes in the packets. Each UDP socket serves one connection ([[file:../../SPEC.org::*1. Overview][SPEC 1]]), so two connections mean two sockets on two ports, each with its own handshake ([[file:../../SPEC.org::*4.1 Handshake][SPEC 4.1]]), streams, and timers.
+
+The program around them is the point. Real programs rarely talk to one peer or own the whole thread: a server serves many clients, a game talks to a server and reads the keyboard. They are built around one loop that waits until something is ready on anything it watches, handles that, and waits again. Your protocol code has to fit into such a loop.
+
+Three things can go wrong:
+
+A loop that waits on one connection leaves the other waiting. Case 9.3.3 sends a line on one connection, then on the other, ten rounds, and expects each echo within 300 ms.
+
+A loop that wakes only for packets misses its timers: a resend, a PROBE's next try, and the keepalive, the ACK a side sends after 1 s without sending anything ([[file:../../SPEC.org::*10. Keepalive and idle timeout][SPEC 10]]). Case 9.3.4 leaves both connections idle for 3.5 s and expects each to send something at least every 1.6 s.
+
+A loop that never sleeps burns a whole CPU core. Case 9.3.5 measures CPU time over 2 idle seconds and allows at most 0.2 s.
+
+The way that avoids all three: wait on both sockets at once, with a timeout that ends at the earliest moment either connection has something due; on waking, let each connection do whatever is ready or due, and wait again.
+
+#+begin_example
+ loop:
+   next due = the earlier of (connection 1's next timer, connection 2's next timer)
+   wait on socket 1 and socket 2, at most until next due
+   connection 1: handle what arrived, what is due; echo what was read
+   connection 2: the same
+#+end_example
+
+A correct run of case 9.3.4: both connections (conn_id =a0000000= and =a0000001=) send a keepalive ACK every second:
+
+#+begin_example
+  1020.5 ms  you sent      ACK       conn_id=a0000001 cum=0 limit=1024 ack_txn=0 ack_delay=0us nbits=0
+  1021.1 ms  you sent      ACK       conn_id=a0000000 cum=0 limit=1024 ack_txn=0 ack_delay=0us nbits=0
+  2021.6 ms  you sent      ACK       conn_id=a0000000 cum=0 limit=1024 ack_txn=0 ack_delay=0us nbits=0
+  2024.0 ms  you sent      ACK       conn_id=a0000001 cum=0 limit=1024 ack_txn=0 ack_delay=0us nbits=0
+#+end_example
+
+A program that serves the first port and never opens the second stops here:
+
+#+begin_example
+9.3.1  FAIL  both ports accept a connection  [testee: echo2]
+  testee 'echo2' never bound port 46500 (waited 3 s)
+  Your program should have: listened on both ports and answered a SYN on each with a SYNACK within
+                            500 ms.
+  next: the program listens on both ports and answers a SYN on each one with a SYNACK; the suite
+        opens the first connection before the second (spec 4.1)
+  ...
+  |      0.1 ms                (starting testee: ./build/fp_echo2 34386 46500)
+  |      3.7 ms  you received  SYN       conn_id=a0000000
+  |      4.5 ms  you sent      SYNACK    conn_id=a0000000
+#+end_example
+
+* What your program has to do now
+
+The program binds both ports when it starts and answers a SYN on each with a SYNACK. The suite opens the first connection first, but the program must not wait for anything on the first before it is ready on the second.
+
+Each connection then behaves like the echo of chapter 9.1. What arrives on one connection never goes out on the other.
+
+The program serves both from one loop in one thread. Whatever arrives on either is handled within milliseconds, even while the other is idle or busy.
+
+Each connection keeps its timers: resends, PROBE tries, and the keepalive. When nothing arrives, the loop still wakes in time for the earliest of these, whichever connection it belongs to.
+
+When there is nothing to do, the program sleeps, and wakes no more often than its timers require. When both connections are over, it exits with status 0.
+
+* Where it lands in your code
+
+The loop is the program's own; the question is what it needs from your protocol code. It needs each connection's socket, to wait on both at once. It needs to learn, for each connection, when that connection next has something to do: the earliest of every deadline your code has, or "now" if something can be sent right away. And after waking, it needs each connection to do whatever is ready or due, without waiting for anything.
+
+Every place in your protocol code that waits by itself, inside a call, is a place where the loop loses control.
+
+* The first step
+
+Case 9.3.1 only needs the program to bind both ports and answer a SYN on each. A loop that waits on both sockets with =poll= gets you there, and the later cases need it too.
+
+* C you'll need
+
+*Waiting on several descriptors.* =poll= takes an array of =struct pollfd=, one per descriptor, each with the events to wait for; afterwards each entry's =revents= says what happened to it. One call, one timeout.
+
+#+begin_src c
+/* a chat client: wait for the keyboard and the server at once, at most 'left' ms */
+struct pollfd fds[2] = {
+  { .fd = STDIN_FILENO, .events = POLLIN },
+  { .fd = server_sock,  .events = POLLIN },
+};
+int ready = poll(fds, 2, left);
+if (ready > 0 && (fds[0].revents & POLLIN)) { /* a line was typed */ }
+if (ready > 0 && (fds[1].revents & POLLIN)) { /* the server sent something */ }
+#+end_src
+
+Free reading: [[https://beej.us/guide/bgnet/html/#poll][Beej's Guide 7.2: poll(), synchronous I/O multiplexing]] and [[https://beej.us/guide/bgnet/html/#pollman][Beej's Guide 9.17: poll()]].
+
+*The timeout of the wait.* A timeout of -1 waits forever and misses every timer; 0 never waits and burns the CPU. Round the time left up, not down: rounding 0.4 ms to 0 makes the loop spin until the deadline. See [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]].
+
+*Seeing CPU time.* =time ./your-program ...= prints the CPU time used at the end; =ps -o time,cmd -p PID= shows it while running. An idle program whose number grows is spinning.
+
+* Why it breaks
+
+| What the suite says                                                                  | Usual cause                                                                         | Where to look                                           |
+|--------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------+---------------------------------------------------------|
+| =testee 'echo2' never bound port 46500 (waited 3 s)=                                 | The second port is opened only after something happened on the first.               | The start of the program.                               |
+| =no echo on connection 2 within 300 ms in round 1=                                   | A call waits for data on connection 1 and leaves connection 2 unserved.             | Every call in the loop that may wait.                   |
+| =connection 2 echoed something else in round 1=                                      | What arrives on one connection is sent back on the other, or both share one buffer. | Where the read bytes are kept until they are sent back. |
+| =connection 1 was silent for 3.5 s, a keepalive is due after 1 s=                    | The loop waits without a timeout, so it wakes only for packets.                     | The timeout passed to the wait.                         |
+| =connection 2 was silent for 2.0 s, a keepalive is due after 1 s= (the numbers vary) | The timeout comes from one connection's timers only.                                | How the two next deadlines are combined.                |
+| =the idle testee used 2.00 s of CPU time in 2 s, expected 0.2 s at most=             | The loop waits with a timeout of 0, or the time left is rounded down to 0.          | The timeout passed to the wait.                         |
+
+* Questions for when the group is green
+
+- For how long may the loop sleep? Go through every deadline since stage 1 and check that each is part of the answer.
+- What goes wrong if the moment a connection reports is too late? If it is always "now"?
+- How would the loop scale to a thousand connections, and what would =poll= cost then?
+- A protocol library can own its sockets and tell the caller what to wait for, or let the caller own the socket and feed packets in. What would each choice change for this program?

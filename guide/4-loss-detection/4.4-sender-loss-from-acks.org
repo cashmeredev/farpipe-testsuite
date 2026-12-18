@@ -1,0 +1,97 @@
+#+title: 4.4 Sender: loss detected from ACKs
+#+startup: showall
+
+Since chapter 4.2 your sender knows which packets above a hole have arrived, but it still waits for the timer to repair the hole. The ACKs often show much earlier that a packet is gone: packets sent after it keep arriving and it doesn't. This group makes the sender draw that conclusion, without mistaking a late packet for a lost one. All cases test the sender (=[testee: send]=).
+
+| Case  | Title                                                                   |
+|-------+-------------------------------------------------------------------------|
+| 4.4.1 | a hole is repaired after one round trip, without waiting for the timer |
+| 4.4.2 | two packets overtaking another is not a loss                            |
+
+* What changes in the protocol, and why
+
+The timer is a last resort: at least 200 ms, on a fresh 200 ms path more like 600 ms. A loss in a busy window shouldn't wait that long when the next few ACKs already show it.
+
+But networks also reorder packets, and a sender that resends at the first sign of a hole sends needless copies. So [[file:../../SPEC.org::*7.2 Loss detected from acknowledgments][SPEC 7.2]] waits for enough evidence, as QUIC does ([[https://www.rfc-editor.org/rfc/rfc9002.html#section-6.1][RFC 9002, section 6.1]]). A packet in flight is lost once a transmission sent after it has been acknowledged and either:
+
+- the highest acknowledged txn is at least 3 ahead of the packet's txn, or
+- the packet has been outstanding for more than 9/8 of the round-trip time plus 1 ms.
+
+txn makes the first test exact: it counts transmissions, retransmissions included. A resent packet isn't declared lost again at once, because its new txn is the highest of all.
+
+A lost packet is resent with a new txn, before new data. If an ACK covers it later because it was only late, it is simply done.
+
+Case 4.4.1 on a 200 ms path, with the first copy of seq 2 lost. The ACK at 407.0 ms reports ack_txn=3, one ahead of seq 2's txn 2; at 411.2 ms ack_txn=5 is three ahead, and seq 2 goes out at once:
+
+#+begin_example
+   404.7 ms  you received  ACK       conn_id=87321abd cum=2 limit=1026 ack_txn=1 ack_delay=2us nbits=0
+   407.0 ms  you received  ACK       conn_id=87321abd cum=2 limit=1026 ack_txn=3 ack_delay=11us nbits=8 bitmap=80
+   409.1 ms  you received  ACK       conn_id=87321abd cum=2 limit=1026 ack_txn=4 ack_delay=17us nbits=8 bitmap=c0
+   411.2 ms  you received  ACK       conn_id=87321abd cum=2 limit=1026 ack_txn=5 ack_delay=13us nbits=8 bitmap=e0
+   411.3 ms  you sent      DATA      conn_id=87321abd seq=2 txn=21 +1200 bytes
+#+end_example
+
+Case 4.4.2 is the opposite: seq 2 arrives 10 ms after two later packets. Two ahead is below 3, and 10 ms is far below 9/8 of 200 ms, so nothing may be resent.
+
+A sender that only has the timer stops at the first case:
+
+#+begin_example
+4.4.1  FAIL  a hole is repaired after one round trip, without waiting for the timer  [testee: send]
+  seq=2 was resent 444 ms after its first copy, expected about 200 ms
+  Your program should have: resent seq 2 within 350 ms of its first copy, as soon as the ACKs for
+                            three later packets showed the hole.
+  next: a packet counts as lost once an ACK acknowledges a transmission whose txn is at least 3
+        higher than the packet's; resend it then, without waiting for the timer (spec 7.2)
+  ...
+#+end_example
+
+* What your program has to do now
+
+After each ACK has been handled (cum, bitmap, round-trip sample), the sender looks at the uncovered packets in flight whose txn is below the ACK's txn. A packet is lost if the ACK's txn is at least 3 ahead of its txn, or if it has been outstanding for more than 9/8 of the round-trip time plus 1 ms.
+
+Lost packets are resent right away, before any new data, with the same seq and payload and the next txn. Their sending time is updated, so the timer and the next sample see the new copy.
+
+The timer stays as it is; it catches what the ACKs can't show (chapter 4.5).
+
+* Where it lands in your code
+
+The check belongs after your sender has taken in an ACK's coverage and round-trip sample, because it uses both. It looks at the same packets the timer looks at and can share the code that resends a packet.
+
+The order of sending changes too: whenever your sender has both lost packets and new data waiting, the lost packets go out first.
+
+For the time condition srtt from chapter 4.3 serves; QUIC uses the larger of srtt and the latest sample.
+
+* The first step
+
+Case 4.4.1 needs only the first condition: once an ACK's txn is at least 3 ahead of an uncovered packet's txn, resend that packet at once.
+
+* C you'll need
+
+*Comparing transmission numbers.* txn wraps like seq. "At least 3 ahead" is a distance, =(uint32_t)(ack_txn - pkt_txn) >= 3=, together with the check that the packet's txn is before the ACK's at all. Plain =<= and =+ 3= break at the wrap. See [[file:../c-notes.org::#unsigned-wraparound][C notes: numbers that wrap around]].
+
+*9/8 with integers.* 9/8 of a time is the time plus an eighth of it:
+
+#+begin_src c
+/* a delivery is overdue at 9/8 of the usual time plus one minute (seconds) */
+int64_t overdue_after = usual + usual / 8 + 60;
+#+end_src
+
+Free reading: [[https://www.rfc-editor.org/rfc/rfc9002.html#section-6.1][RFC 9002, section 6.1: Acknowledgment-Based Detection]] gives the two thresholds and the reasons for their values.
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =seq=2 was resent 444 ms after its first copy, expected about 200 ms= | Only the timer repairs the hole. | What your sender does after handling an ACK. |
+| =the testee resent seq 2, but nothing was lost= (in 4.4.2) | The threshold is 2 instead of 3, or the time condition uses a round trip far too small. | The two conditions. |
+| =the testee resent seq 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, but only seq 2 was lost= | Covered packets are checked too, or the packet need not be before the reported transmission. | Which packets the check looks at. |
+| =the stream isn't complete (after 6 s): 2 packets in order, FIN on seq=20= | The resent copy keeps its old txn, or a packet declared lost is never sent. | Where txn and the sending time are set on a resend. |
+| =seq=2 was resent with a different payload (1200 bytes the first time, 0 bytes in txn=21)= | The resend takes its bytes from data already freed or reused. | Where the resend finds the payload. |
+
+* Questions for when the group is green
+
+- Why 3, and not 1? What would a threshold of 1 cost on a path that reorders packets now and then?
+- What would go wrong with the first condition if a resent packet kept its old txn?
+- When does the time condition catch a loss that the txn condition misses?
+- Why do retransmissions go out before new data?
+- Which losses can this rule never detect, however many ACKs arrive?

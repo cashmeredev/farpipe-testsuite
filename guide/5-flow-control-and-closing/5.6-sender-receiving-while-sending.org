@@ -1,0 +1,100 @@
+#+title: 5.6 Sender: receiving while sending
+#+startup: showall
+
+[[file:5.5-receiver-closing.org][Chapter 5.5]] gave your receiver a stream of its own. This group is the mirror image: the suite sends your sender a short stream, a DATA packet and a FIN, while your sender waits for its own FIN to be acknowledged, and your sender acknowledges it. All cases test the sender (=[testee: send]=).
+
+| Case  | Title                                             |
+|-------+---------------------------------------------------|
+| 5.6.1 | the sender ACKs a DATA packet from the other side |
+| 5.6.2 | the sender ACKs the other side's FIN and then exits |
+
+* What changes in the protocol, and why
+
+Nothing new is added. [[file:../../SPEC.org::*6. Acknowledging data][SPEC 6]] was never limited to the program you call the receiver: every DATA packet gets an ACK, at whichever side it arrives. And [[file:../../SPEC.org::*9. End of stream and closing][SPEC 9]] says each direction ends independently, and a side that has sent its FIN keeps receiving and acknowledging.
+
+A side that sends and receives deals with two streams whose numbers have nothing to do with each other. An ACK your sender sends describes the peer's stream: its cum, ack_txn, limit and bitmap all come from what the peer sent. Your sender's own packets aren't mentioned in it.
+
+The two streams also end separately. The suite's FIN is a DATA packet like any other and gets an ACK. Your sender still exits once its own FIN is acknowledged; the suite makes sure its own FIN was acknowledged first.
+
+#+begin_example
+  your sender                                 the suite
+  DATA seq=1 txn=1 FIN         -----x         (treated as lost)
+                               <-----------   DATA seq=0 txn=0 "going the other way\n"
+  ACK cum=1                    ----------->
+                               <-----------   DATA seq=1 txn=1 FIN
+  ACK cum=2                    ----------->
+  DATA seq=1 txn=2 FIN         ----------->   (resent on the timer)
+                               <-----------   ACK cum=2
+  own FIN ACKed: exit 0
+#+end_example
+
+A sender that reads only ACKs lets the suite's DATA packet go unanswered:
+
+#+begin_example
+5.6.1  FAIL  the sender ACKs a DATA packet from the other side  [testee: send]
+  no ACK with cum=1 for DATA seq=0 within 200 ms, and no ACK at all
+  Your program should have: answered the suite's DATA packet (seq 0) with an ACK that says cum=1.
+  next: the sending side is a receiver too: a DATA packet from the peer gets an ACK, the same way
+        the receiving program answers one, also while the sender waits for its own FIN to be ACKed
+        (spec 6, 9)
+  ...
+  |      3.2 ms  you sent      DATA      conn_id=e49a1df7 seq=1 txn=1 flags=FIN
+  |      3.2 ms                (the suite treats seq=1 txn=1 as lost)
+  |     53.2 ms  you received  DATA      conn_id=e49a1df7 seq=0 txn=0 +20 bytes
+  |    203.6 ms  you sent      DATA      conn_id=e49a1df7 seq=1 txn=2 flags=FIN
+#+end_example
+
+* What your program has to do now
+
+A DATA packet from the peer can arrive at any time. It gets what your receiver gives it: the checks that drop invalid packets, the decision on its seq, and an ACK that describes the peer's stream. In case 5.6.1 an ACK with cum=1 must come back within 200 ms, while your sender's FIN is still unacknowledged.
+
+In case 5.6.2 the suite then sends its FIN on seq 1, which gets an ACK with cum=2. Then it lets your sender's FIN through, which your sender is still resending, and ACKs it. Your sender exits with status 0, and its own stream must be complete.
+
+What your sender does with the received bytes is up to you; its stdout isn't compared here.
+
+* Where it lands in your code
+
+Where your sender looks at the type of an incoming packet, DATA is one more type, and its handling is what your receiver does with one. Whether the sender reuses that code or has its own version is your choice. What matters is that nothing about the peer's stream changes anything about your own, and the other way round.
+
+Your sender may not build ACKs yet; it needs to now, from the incoming stream's values.
+
+When your sender finishes doesn't change. But if, while it waits for the ACK of its FIN, it drops everything that isn't an ACK, it has to take DATA packets too.
+
+* The first step
+
+Case 5.6.1 needs your sender to answer a DATA packet with an ACK whose cum is one past its seq, while it waits for its own FIN to be acknowledged.
+
+* C you'll need
+
+*Two sets of the same names.* seq, txn and cum now exist once per direction, and mixing them up gives ACKs with plausible but wrong numbers. Name things so that "incoming" and "outgoing" can't be confused; the compiler can help if the two can't be passed for each other.
+
+*Dispatch on a type byte.* A =switch= with one =case= per type and a =default= that ignores the rest makes it hard to forget a type. A missing =break= makes a DATA packet fall through into the next type's handling.
+
+#+begin_src c
+switch (command) {         /* a vending machine's keypad */
+case 'C': cancel(); break;
+case 'O': order();  break;
+default:  break;          /* unknown keys are ignored */
+}
+#+end_src
+
+Free reading: [[https://beej.us/guide/bgnet/html/#close-and-shutdownget-outta-my-face][Beej's Guide 5.9: close() and shutdown()]] on ending one direction while the other stays open, and [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.6][RFC 9293 3.6, on closing a TCP connection]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =no ACK with cum=1 for DATA seq=0 within 200 ms, and no ACK at all= | The sender ignores every packet that isn't an ACK. | Where your sender looks at the packet type. |
+| =no ACK with cum=1 for DATA seq=0 within 200 ms, only ACKs with cum=0 txn=0= | cum of the incoming stream never moves. | What your sender records about the incoming stream. |
+| =no ACK with cum=2 for the FIN on seq=1 within 200 ms, and no ACK at all= | The peer's FIN is taken as the end of the sender's own stream. | The handling of the FIN flag on an incoming packet. |
+| =the stream isn't complete after 5 s: 1 packet in order, no FIN yet= | The sender exited on the suite's FIN, or stopped resending its own. | When your sender finishes; the resend deadline. |
+| =seq=1 was resent with a different payload (0 bytes the first time, 20 bytes in txn=2)= | The incoming payload overwrote the sender's own packet. | Where incoming payloads go. |
+
+Messages with numbers are shown as a typical run prints them.
+
+* Questions for when the group is green
+
+- Your sender's ACKs carry a limit, but nothing reads what arrives. What should that limit be?
+- Why can the sender exit once its own FIN is acknowledged, even if the peer's stream hasn't ended?
+- An ACK could ride along in a DATA packet, as in TCP. What would farpipe gain, and what would it cost?
+- Your two programs now do almost the same things. What still differs?

@@ -1,0 +1,112 @@
+#+title: 2.2 Receiver: the stream on stdout, FIN, and exit
+#+startup: showall
+
+Now the payloads go to stdout, in order, each byte once, and the stream gets an end: the FIN flag. Once everything up to it has arrived, your receiver exits with status 0. All cases test the receiver (=[testee: recv]=).
+
+|  Case | Title                                                    |
+|-------+----------------------------------------------------------|
+| 2.2.1 | after the FIN is ACKed, the receiver exits with status 0 |
+| 2.2.2 | the payloads are on stdout, in order, and nothing else   |
+| 2.2.3 | a FIN on a packet with payload ends the stream too       |
+| 2.2.4 | duplicates don't show up twice in the output             |
+| 2.2.5 | a FIN that arrives early doesn't cut the stream short    |
+| 2.2.6 | ignored packets leave nothing in the output              |
+| 2.2.7 | binary data comes through untouched                      |
+
+* What changes in the protocol, and why
+
+The receiver has to know when the stream is over. Like TCP, farpipe marks the end with a FIN flag ([[file:../../SPEC.org::*9. End of stream and closing][SPEC 9]]). The FIN is not a packet type: it is the flag with value 1 in the flags byte of a DATA packet, and that packet has a seq of its own, one past the last packet with data. Any DATA packet may carry it, payload included.
+
+Because the FIN is an ordinary DATA packet, everything from chapter 2.1 applies to it: it gets an ACK whose cum moves past it, and the sender resends it until that ACK arrives.
+
+The end is defined by order, not by arrival. If the FIN overtakes a packet, the stream is not over yet: [[file:../../SPEC.org::*6.1 What the receiver does with a DATA packet][SPEC 6.1]] says "The receiver delivers the stream to the application in order and exactly once".
+
+For your receiver, "the application" is stdout. The suite compares it with what it sent, byte for byte, after your program has exited. stdout carries the payloads and nothing else; debugging output goes to stderr, which =fpt next= prints below the log.
+
+The exchange of case 2.2.1:
+
+#+begin_example
+ the suite                          your receiver            stdout
+ DATA seq=0 "one,"       ------>    cum 0 -> 1, write  --->  one,
+                         <------    ACK cum=1
+ DATA seq=1 "two,"       ------>    cum 1 -> 2, write  --->  one,two,
+                         <------    ACK cum=2
+ DATA seq=2 "three\n"    ------>    cum 2 -> 3, write  --->  one,two,three\n
+                         <------    ACK cum=3
+ DATA seq=3 flags=FIN    ------>    cum 3 -> 4: the stream is complete
+                         <------    ACK cum=4
+                                    exit with status 0
+#+end_example
+
+A receiver that passes 2.1 already sends all of these ACKs. What it doesn't do yet is stop:
+
+#+begin_example
+2.2.1  FAIL  after the FIN is ACKed, the receiver exits with status 0  [testee: recv]
+  the testee is still running 5 s after its stream was complete and ACKed
+  Your program should have: exited with status 0 within 5 s once the whole stream was ACKed.
+  next: once everything up to and including the FIN has arrived and been ACKed, the stream is over:
+        exit with status 0; lingering briefly to answer a resent FIN is fine (spec 9)
+  ...
+  |      7.8 ms  you sent      ACK       conn_id=5eed1234 cum=3 limit=1027 ack_txn=2 ack_delay=0us nbits=0
+  |      7.9 ms  you received  DATA      conn_id=5eed1234 seq=3 txn=3 flags=FIN
+  |      7.9 ms  you sent      ACK       conn_id=5eed1234 cum=4 limit=1028 ack_txn=3 ack_delay=0us nbits=0
+#+end_example
+
+* What your program has to do now
+
+A payload is written to stdout at the moment its packet is accepted as the next one in order, the same moment cum moves past it. So the output is in seq order, and a duplicate, which doesn't move cum, is not written. An ignored packet never gets that far. A packet that arrives early is dropped or held until its turn; either way it is written once, when its turn comes.
+
+A packet with the FIN flag is handled like the others: if it is next in order, its payload (if any) is written, cum moves past it, and the ACK goes out. Only then is the stream complete. A FIN ahead of a hole is just an early packet: it gets an ACK with cum still at the hole.
+
+Once the stream is complete and the FIN is ACKed, the receiver makes sure everything it wrote has reached stdout and exits with status 0, within 5 seconds. It may linger briefly to answer a FIN the sender resends because the last ACK got lost; the reference stays until the sender has been quiet for two round trips, at most 3 seconds (SPEC 9). It must not leave before the FIN is ACKed.
+
+Every payload byte is data, the zero byte included.
+
+* Where it lands in your code
+
+Writing a payload belongs where your receiver accepts a packet in order and moves cum; that place exists since chapter 2.1 and gets a second job.
+
+The FIN needs the receiver to notice the flag on a packet it accepts in order, and the part that reads packets needs a way to finish once the stream is complete. What comes after it has to flush stdout and end with status 0. Lingering, if you want it, happens after that point and still answers a resent FIN.
+
+For the early FIN of 2.2.5, ask yourself when your receiver looks at the flag: before or after it knows the packet is next in order.
+
+* The first step
+
+Case 2.2.1 doesn't look at stdout yet. When the packet that moves cum carries the FIN flag, send its ACK as usual and then exit with status 0.
+
+* C you'll need
+
+*Testing a flag.* Test the FIN bit with =&=, not with ~==~: a packet may carry other flags as well. [[file:../c-notes.org::#bit-flags][C notes: bit flags]].
+
+#+begin_src c
+if (lamp & LAMP_BLINKING) { /* blinking, whatever else is set */ }
+#+end_src
+
+*Binary data on stdout.* A payload is bytes with a length, not a C string: it can contain zero bytes and has none at the end. =printf("%s", ...)=, =puts=, =fputs=, and =strlen= stop at the first zero byte. Write with a function that takes a length:
+
+#+begin_src c
+fwrite(record, 1, len, stdout);   /* 'len' raw bytes, zeros included */
+#+end_src
+
+=write= may write fewer bytes than asked; =fwrite= retries for you. Don't mix the two on stdout, since only =fwrite= is buffered. See [[file:../c-notes.org::#binary-output][C notes: binary data on stdout]].
+
+*Buffered output and exit.* When stdout is a pipe, as under the suite, stdio holds output in a buffer until it is full, until =fflush(stdout)=, or until the program ends with =exit= or a =return= from =main=. A program that ends with =_exit=, crashes, or is killed loses that buffer, and the suite sees an empty stdout. [[file:../c-notes.org::#exit-status][C notes: exit status]] covers the status.
+
+*The payload inside the datagram.* It starts right after the 16-byte header; its length is the datagram's length minus 16. See [[https://beej.us/guide/bgnet/html/#sonofdataencap][Beej's Guide 7.6: Son of Data Encapsulation]] and [[https://beej.us/guide/bgnet/html/#recvman][Beej's Guide 9.18: recv(), recvfrom()]].
+
+* Why it breaks
+
+| What the suite says                                                                            | Usual cause                                                                                                     | Where to look                                          |
+|------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------------+--------------------------------------------------------|
+| =the testee is still running 5 s after its stream was complete and ACKed=                      | The FIN flag is never checked, or the receiver has no way to finish.                                            | Where a packet is accepted in order; how reading ends. |
+| =no ACK with cum=4 for DATA seq=3 within 200 ms, and no ACK at all=                            | The receiver exits before sending the ACK for the FIN.                                                          | The order of "ACK" and "exit" after the FIN.           |
+| =the testee's stdout is empty, expected 14 bytes=                                              | Nothing is written, or it stays in the stdio buffer because the program doesn't end through =exit= or =return=. | Where a packet is accepted; how the program ends.      |
+| =the testee's stdout is 28 bytes, expected 14 (and the bytes that arrived don't match either)= | Duplicates are written again.                                                                                   | Where the payload is written: only where cum moves.    |
+| =the testee exited with status 0 when the FIN arrived, but seq=1 before it was still missing=  | The FIN flag is acted on before the seq is checked.                                                             | Where the flag is noticed.                             |
+| =the testee's stdout is empty, expected 1716 bytes= (in 2.2.7)                                 | The payload is written as a C string; here the first byte is 0.                                                 | The call that writes the payload.                      |
+
+* Questions for when the group is green
+
+- Why is the FIN a flag on a DATA packet with a seq of its own and not a packet type of its own?
+- The ACK for the FIN can get lost. What does the sender do then, and what does that mean for how soon the receiver may exit?
+- What would change if your receiver collected the whole stream and wrote it at the end?

@@ -1,0 +1,103 @@
+#+title: 7.4 Sender: when the path changes
+#+startup: showall
+
+In this group the link changes during the transfer: it becomes faster, slower, and its round trip grows fourfold. Your sender has to notice each change from the ACKs and follow it. All cases test the sender, started without a rate (=[testee: send]=). All three are slow (8, 8, and 31 seconds); =fpt next --skip-slow= leaves them out.
+
+|  Case | Title                            |
+|-------+----------------------------------|
+| 7.4.1 | more bandwidth is found (slow)   |
+| 7.4.2 | less bandwidth is noticed (slow) |
+| 7.4.3 | a longer route is noticed (slow) |
+
+* What changes in the protocol, and why
+
+A real path changes: other traffic comes and goes, routes change. The rate control of [[file:7.1-sender-pacing-at-the-delivery-rate.org][chapter 7.1]] already has the three pieces that handle this; this group checks that each works ([[file:../../SPEC.org::*12. Sending rate][SPEC 12]], [[file:../../SPEC.org::*7.1 Round-trip time][SPEC 7.1]]).
+
+*More bandwidth.* A sender pacing exactly at its estimate gets exactly that delivered; only sending above it now and then discovers that more fits. In a cycle of about eight round trips, the reference paces about a quarter above the estimate for one round trip, a quarter below for the next to drain the queue, and at the estimate for the other six. Each cycle with room raises the estimate by up to a quarter.
+
+*Less bandwidth.* When the link gets slower, the samples drop at once, but an old high sample stays in the estimate's window as long as the window remembers it. If the window covers the whole connection, the estimate never drops, and the link drops everything that doesn't fit. So the window is short, roughly the last ten round trips.
+
+*A longer route.* The shortest round trip measured only ever goes down, which is right while the path stays the same. When the route becomes longer, the old minimum is wrong, and no new sample corrects it. The allowance for data in flight, the estimate times the shortest round trip, becomes too small: with 160 ms real and 40 ms remembered, the sender allows a quarter of what the link needs, delivers less, its estimate drops, and the allowance shrinks further. The way out: when the minimum hasn't been seen again for about ten seconds, measure it anew. Its own queued packets would distort that, so the reference keeps only four packets in flight for 200 ms, lets the queue empty, and takes the lowest round trip of that moment.
+
+#+begin_example
+ 7.4.3, the route grows from 40 to 160 ms at second 3
+
+ shortest round trip known:  40 ms ................ (10 s, not seen again) 160 ms
+ data allowed in flight:     right   too small, shrinking                 right again
+ throughput:                 full    collapses                            probes back up
+                             |-------|--------------------------------------|----------->
+                             0       3                                      ~13      ~25 s
+#+end_example
+
+The reference in 7.4.3: the throughput falls after the change and climbs back over several probing cycles once the round trip has been measured anew:
+
+#+begin_example
+  3071.4 ms                (the round trip is now 160 ms)
+ 31073.5 ms                (3.0-9.0 s: 1.02 Mbit/s through a 4 Mbit/s link (26%), median wait in the queue 2 ms, 0 packets dropped)
+ 31074.2 ms                (9.0-15.0 s: 0.48 Mbit/s through a 4 Mbit/s link (12%), median wait in the queue 2 ms, 0 packets dropped)
+ 31075.3 ms                (21.0-27.0 s: 3.12 Mbit/s through a 4 Mbit/s link (78%), median wait in the queue 2 ms, 0 packets dropped)
+ 31075.9 ms                (27.0-31.0 s: 3.90 Mbit/s through a 4 Mbit/s link (98%), median wait in the queue 2 ms, 0 packets dropped)
+#+end_example
+
+A sender that never paces above its estimate after the start stops at the first case (=fpt next 7.4.1=):
+
+#+begin_example
+7.4.1  FAIL  more bandwidth is found  [testee: send]
+  1.87 Mbit/s came through 3 s after the link went from 2 to 6 Mbit/s, expected at least 4.5
+  Your program should have: probed above its measured rate now and then, so that 3 s after the link
+                            went from 2 to 6 Mbit/s at least 4.5 Mbit/s came through.
+  next: keep probing: now and then, for about one round trip, send about a quarter above the
+        measured rate; when the link carries more, the measurement grows (spec 12)
+  ...
+  |   7979.0 ms  you sent      DATA      conn_id=137feb30 seq=1567 txn=1848 +1200 bytes
+  |   7979.0 ms  you received  ACK       conn_id=137feb30 cum=1560 limit=2584 ack_txn=1840 ack_delay=5us nbits=0
+#+end_example
+
+* What your program has to do now
+
+Your sender, started without a rate, keeps probing for the whole transfer, as described above. When the link went from 2 to 6 Mbit/s, at least 4.5 Mbit/s must come through three seconds later.
+
+Its estimate is the highest sample of roughly the last ten round trips. When the link went from 6 to 2 Mbit/s, at least 1.5 Mbit/s must come through three seconds later, with at most 3% of the packets dropped in that time.
+
+After about ten seconds without a round trip as short as its shortest one, it measures the shortest round trip anew, as described above, and goes back to what it was doing. After the round trip grew from 40 to 160 ms, at least 3 Mbit/s must come through 24 seconds later.
+
+* Where it lands in your code
+
+All three pieces belong to the rate control from chapters 7.1 and 7.2. The probing cycle is how the factor on the estimate changes from round to round once the start and the drain are over. The forgetting happens where the estimate is formed from the samples; the rounds counted since chapter 7.2 are the periods to measure a sample's age in. The re-measuring of the shortest round trip starts from where round-trip samples are taken; for its duration, the decision how much may be in flight uses the small allowance, and afterwards the sender carries on where it left off.
+
+* The first step
+
+Run =fpt next 7.4.1= alone; it takes 8 seconds. If your sender paces at a constant factor once the start is over, the probing cycle comes first.
+
+* C you'll need
+
+*The highest value of a recent window.* One variable replaced by any larger value never forgets. A window needs one slot per period, for example a small array indexed by the period number modulo its size; a new period overwrites its slot, and the maximum is taken over all slots. The trap: clear the slot when its period begins, or the value from ten periods ago survives.
+
+*The modulo of a counter.* Going backwards is the trap: on day 0, =(n - 1) % 10= is -1 for a signed counter and nonsense for an unsigned one. Add the size minus one instead.
+
+#+begin_src c
+/* rainfall: which of seven daily slots is today, for an unsigned day counter */
+unsigned today = day % 7;
+unsigned yesterday = (day + 6) % 7;   /* not (day - 1) % 7, which is wrong on day 0 */
+#+end_src
+
+Free reading: the BBR draft's sections [[https://datatracker.ietf.org/doc/html/draft-ietf-ccwg-bbr#name-probebw][ProbeBW]] and [[https://datatracker.ietf.org/doc/html/draft-ietf-ccwg-bbr#name-probertt][ProbeRTT]]. The draft's cycle is more elaborate; the idea is the same.
+
+* Why it breaks
+
+| What the suite says                                                                          | Usual cause                                                                                             | Where to look                                |
+|----------------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------+----------------------------------------------|
+| =1.87 Mbit/s came through 3 s after the link went from 2 to 6 Mbit/s, expected at least 4.5= | No probing after the start: the factor on the estimate is always 1.                                     | The factor after the start and the drain.    |
+| =3 s after the link slowed down it still dropped 41.8% of the packets, expected 3% at most=  | The estimate never forgets: it is the highest sample of the whole connection.                           | How the estimate is formed from the samples. |
+| =0.90 Mbit/s came through 3 s after the link went from 6 to 2 Mbit/s, expected at least 1.5= | The sender cuts its rate on the losses after the change.                                                | What happens when a packet is declared lost. |
+| =0.24 Mbit/s came through 24 s after the round trip grew to 160 ms, expected at least 3.0=   | The shortest round trip never expires, so the allowance for data in flight stays sized for 40 ms.       | Where the shortest round trip is kept.       |
+| =1.50 Mbit/s came through 24 s after the round trip grew to 160 ms, expected at least 3.0=   | After measuring the round trip anew, the sender doesn't return to probing, or the measuring never ends. | The end of the re-measuring.                 |
+
+The numbers differ from run to run.
+
+* Questions for when the group is green
+
+- What would be lost without the round trip below the estimate in each cycle, and what gained?
+- Why ten round trips for the estimate's window and ten seconds for the shortest round trip? What if either were much shorter or longer?
+- What limits how fast the reference recovers from the longer route?
+- Several senders like yours share one link, each draining the queue now and then to measure. What happens?

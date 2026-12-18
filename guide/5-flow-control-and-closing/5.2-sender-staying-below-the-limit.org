@@ -1,0 +1,87 @@
+#+title: 5.2 Sender: staying below the limit
+#+startup: showall
+
+In [[file:5.1-receiver-moving-the-limit.org][chapter 5.1]] your receiver learned to say how far the sender may go. This group is the other half: your sender reads the limit from the ACKs and never sends a new packet at or past it. The suite plays a receiver whose application stops reading for a while. All cases test the sender (=[testee: send]=).
+
+| Case  | Title                                               |
+|-------+-----------------------------------------------------|
+| 5.2.1 | the sender stops at the limit                       |
+| 5.2.2 | when the limit moves, the rest of the stream follows |
+| 5.2.3 | a limit that moves backward is ignored              |
+
+* What changes in the protocol, and why
+
+Your sender's own window protects the path, not the receiver. A receiver whose application reads slowly would still be flooded and would have to drop what it can't keep.
+
+The limit protects the receiver ([[file:../../SPEC.org::*5. Sending data][SPEC 5]], [[file:../../SPEC.org::*8. Flow control][SPEC 8]]): a side must not send a packet for the first time unless its seq is before the peer's limit. Before the first ACK the limit is 1024.
+
+Three details matter. The rule is about first transmissions; a lost packet may be resent whatever the limit says, because the receiver has already made room for it. The limit only moves forward: an old, reordered ACK carries a lower limit, and the sender ignores it. And a sender stopped at the limit is not done: it keeps waiting, and the ACK that raises the limit is the signal to continue.
+
+#+begin_example
+  your sender                                  the suite as receiver
+  limit 1024 (before any ACK)
+  DATA seq=0 ... seq=1023     ------------>
+                              <------------    ACK cum=1024 limit=1024
+  next seq is 1024, not before 1024: wait
+                              <------------    ACK cum=1024 limit=3072
+  DATA seq=1024 ...           ------------>
+#+end_example
+
+A sender that ignores the limit runs straight through it:
+
+#+begin_example
+5.2.1  FAIL  the sender stops at the limit  [testee: send]
+  seq=1100 arrived although the limit was 1024
+  Your program should have: sent nothing with seq 1024 or higher while every ACK announced
+                            limit=1024.
+  next: read the limit from every ACK and send a packet for the first time only while its seq is
+        before that limit; until the first ACK arrives the limit is 1024 (spec 5, 8)
+  ...
+  |     39.3 ms  you sent      DATA      conn_id=be9547c8 seq=1099 txn=1099 +1200 bytes
+  |     39.3 ms  you received  ACK       conn_id=be9547c8 cum=1100 limit=1024 ack_txn=1099 ack_delay=3us nbits=0
+  |     39.3 ms  you sent      DATA      conn_id=be9547c8 seq=1100 txn=1100 flags=FIN
+#+end_example
+
+* What your program has to do now
+
+Your sender starts with a limit of 1024. A limit in an accepted ACK that is ahead of the current one replaces it; a lower one is ignored. A new packet goes out only if your own window allows it, as before, and its seq is before the limit. The FIN is a packet like any other and waits too.
+
+In case 5.2.1 the stream is 1100 packets and every ACK says limit=1024: your sender sends seq 0 to 1023 and then nothing for half a second. In 5.2.2 a single ACK then raises the limit, and the rest and the FIN must follow within 5 seconds. In 5.2.3 the limit is 2048, then ACKs say 1500; your sender goes up to seq 2047 and finishes when the limit is raised again.
+
+* Where it lands in your code
+
+Your sender now takes one more field out of every ACK it accepts. The decision "may I send a new packet now?" gets a second condition. Resending lost packets must not get it.
+
+Look at how your sender waits. Stopped at the limit, it has nothing in flight, so no resend deadline applies. If "nothing in flight" ends its work or its loop, it stops at the limit for good. It has to keep waiting for packets until the limit moves or the stream is finished.
+
+* The first step
+
+Case 5.2.1 needs only the check before sending a new packet, with 1024 before the first ACK. Carrying on afterwards is the next case.
+
+* C you'll need
+
+*Wrap-aware comparisons.* "seq is before limit" and "this limit is ahead of mine" compare by the sign of the difference ([[file:../c-notes.org::#unsigned-wraparound][C notes: numbers that wrap around]]). "Before" is strict: a seq equal to the limit may not be sent.
+
+*Waiting without a deadline.* With nothing due, =poll= takes a timeout of -1. Chapters 5.9 and 5.10 bring deadlines back even then, so computing the wait from whatever deadlines exist, and waiting forever only when there are none, ages well. See [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]].
+
+Free reading: [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6][RFC 9293 3.8.6: Managing the Window]] and [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6.2.1][RFC 9293 3.8.6.2.1: Sender's Algorithm, When to Send Data]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =seq=1100 arrived although the limit was 1024= | The limit isn't read or isn't checked. | The condition before a new packet is sent. |
+| =seq=1024 arrived although the limit was 1024= | The comparison lets a seq equal to the limit through. | The comparison with the limit. |
+| =the first 1024 packets didn't arrive within 8 s: 0 packets in order, no FIN yet= | The limit starts at 0 instead of 1024. | The initial limit. |
+| =the stream isn't complete after 5 s: 1024 packets in order, no FIN yet= (in 5.2.2) | The limit is taken only once, or the sender stops waiting when nothing is in flight. | Where the limit is updated; the wait. |
+| =the testee stopped before seq 2047 after a lower limit showed up: 1500 packets in order, no FIN yet= | A lower limit is taken too. | Where the limit is updated. |
+| =seq=2050 arrived although the limit never went past 2048= | Some new packets skip the check, often the FIN. | Every place that sends a new packet. |
+
+Messages with numbers are shown as a typical run prints them.
+
+* Questions for when the group is green
+
+- Why may a lost packet be resent even if its seq is no longer before the limit?
+- What would go wrong if the limit before the first ACK were 0? Or unlimited?
+- Your sender has two brakes now. Which one protects what?
+- A sender stopped at the limit relies on a single ACK to continue. What if that ACK is lost? What in this stage repairs it?

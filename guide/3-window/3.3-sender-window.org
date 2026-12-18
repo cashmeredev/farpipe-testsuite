@@ -1,0 +1,96 @@
+#+title: 3.3 Sender: several packets in flight
+#+startup: showall
+
+Your stop-and-wait sender from stage 2 is correct and slow: one packet per round trip. This group lets it send as many packets as the receiver's limit allows before the first ACK comes back, and keep them all until ACKs cover them. All cases test the sender (=[testee: send]=).
+
+| Case  | Title                                                            |
+|-------+------------------------------------------------------------------|
+| 3.3.1 | a second packet goes out before the first is ACKed               |
+| 3.3.2 | several packets are in flight at once                            |
+| 3.3.3 | with several packets in flight, the whole stream gets through    |
+| 3.3.4 | one cumulative ACK settles everything below it                   |
+| 3.3.5 | 1 MiB crosses a 20 ms path in under 6 s                          |
+| 3.3.6 | a packet lost in the middle of the window is resent by the timer |
+
+* What changes in the protocol, and why
+
+On a 20 ms path, stop-and-wait moves 1200 bytes per round trip: 60 KB per second, so 1 MiB takes about 18 seconds of waiting. A sender with 100 packets in flight moves 100 times as much.
+
+The protocol already allows this. [[file:../../SPEC.org::*5. Sending data][SPEC 5]] lets a side send a new packet as long as its seq is before the peer's limit, which is 1024 until the first ACK says otherwise ([[file:../../SPEC.org::*8. Flow control][SPEC 8]]). Your receiver keeps early packets since [[file:3.1-receiver-keeping-early-packets.org][chapter 3.1]]. And cum is cumulative: an ACK with cum=8 covers every packet before seq 8, including those whose own ACKs were lost.
+
+A packet remains the sender's responsibility until an ACK covers it. The set of such packets, from the oldest uncovered one to the newest one sent, moves forward as ACKs arrive. That moving set is the window.
+
+Losses are handled by the timer of chapter 2.4, stretched over the window ([[file:../../SPEC.org::*7.3 Loss detected by timeout][SPEC 7.3]]): when no ACK has acknowledged anything new for 200 ms, every packet outstanding longer than that is resent with a new txn. Chapters 4.2 and 4.3 make this smarter; until then, resending everything above a hole is wasteful but correct.
+
+The suite's ACKs may now carry a bitmap after the 20-byte body. Your sender may ignore it, but must accept ACKs longer than 36 bytes.
+
+A stop-and-wait sender stops at the first case:
+
+#+begin_example
+3.3.1  FAIL  a second packet goes out before the first is ACKed  [testee: send]
+  no DATA seq=1 before any ACK within 1000 ms
+  Your program should have: sent seq 1 while seq 0 was still unACKed.
+  next: send the next packet without waiting for the ACK of the one before, as long as its seq is
+        before the limit (1024 until the first ACK says otherwise) (spec 5, 8)
+  ...
+  |      2.8 ms  you sent      DATA      conn_id=7d40a5d8 seq=0 txn=0 +1200 bytes
+  |    204.5 ms  you sent      DATA      conn_id=7d40a5d8 seq=0 txn=1 +1200 bytes
+  |    406.3 ms  you sent      DATA      conn_id=7d40a5d8 seq=0 txn=2 +1200 bytes
+  ...
+#+end_example
+
+* What your program has to do now
+
+After the handshake, the sender sends packet after packet, each with the next seq and txn, without waiting for ACKs, as long as there is input and the next seq is before the limit. It keeps every packet until an ACK covers it.
+
+When an ACK arrives, every packet before its cum is done and leaves the window. A limit further ahead than the one the sender has is taken; a limit behind it is ignored. Then the sender fills the window again from stdin.
+
+At the end of stdin the FIN goes out on the next seq, as part of the window. The sender exits with status 0 once an ACK covers the FIN.
+
+The timer watches the window as a whole. Each ACK that acknowledges something new starts the 200 ms over. When they run out, every packet sent more than 200 ms ago is resent with the same seq and payload and a new txn. A timer that only resends the newest packet strands a lost packet in the middle of the window forever.
+
+* Where it lands in your code
+
+Your sender's order of work changes from "send one packet, wait for its ACK" to "send while the window allows, wait for an ACK or the timer, handle what came, repeat". Sending new packets happens as often as the window has room, not once per ACK.
+
+What you kept for resending in chapter 2.4 now has to cover every packet in flight: for any seq in the window, your sender must be able to resend exactly the same packet and know when it was last sent. The mapping from seq to a fixed set of places from chapter 3.1 works here too.
+
+Handling an ACK changes from "is my packet covered?" to "which packets does this cum cover?", and it also takes the limit. Reading stdin happens at more moments, and the end of input must still be noticed exactly once.
+
+* The first step
+
+Case 3.3.1 gives your sender 5000 bytes and ACKs nothing. After sending seq 0, send seq 1 right away instead of waiting for an ACK.
+
+* C you'll need
+
+*Many deadlines, one wait.* Compute the earliest moment at which something is due before each wait, and use the time left as the timeout. With this chapter's rule there is only one: 200 ms after the last ACK that acknowledged something new, or after the last resend. See [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]].
+
+*Places for packets.* place = seq % size, with a power of two as the size; see [[file:../c-notes.org::#ring-index][C notes: a fixed set of places for an endless counter]]. 1024 packets of 1200 bytes are about 1.2 MB: make it =static= or use =calloc=, never a local array.
+
+*Counting in the window.* The number in flight is an unsigned difference, right across the wrap ([[file:../c-notes.org::#unsigned-wraparound][C notes: numbers that wrap around]]):
+
+#+begin_src c
+/* a ticket machine: tickets out between the oldest open one and the next */
+uint32_t open_tickets = next_ticket - oldest_open;
+#+end_src
+
+Free reading: [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6][RFC 9293, section 3.8.6: Managing the Window]], [[https://beej.us/guide/bgnet/html/#blocking][Beej's Guide 7.1: Blocking]] and [[https://beej.us/guide/bgnet/html/#poll][7.2: poll()]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =no DATA seq=1 before any ACK within 1000 ms= | The sender still waits for an ACK before the next packet. | The order of work in your sender's loop. |
+| =only seq 0, 1, 2, 3 arrived in 120 ms without ACKs, expected at least 8 packets in flight= | The window is a small fixed number instead of the limit. | The condition that decides whether another packet may go out. |
+| =seq 0, 1, 2, 3, 4, 5, 6, 7 were sent again after an ACK with cum=8= | An ACK is taken to cover only the oldest packet. | The handling of an ACK: everything before cum is done. |
+| =the stream isn't complete (after 5 s): 5 packets in order, FIN on seq=20= | The timer resends only the newest packet. | What is resent when the timer runs out. |
+| =the stream isn't complete (the testee has sent nothing for 3 s): 12 packets in order, no FIN yet= | The sender blocks in a read from stdin or a wait without a timeout. | Every call that can wait. |
+| =testee 'send' exited with status 1= | An ACK longer than 36 bytes is treated as an error. | The code that reads an ACK: a bitmap may follow the body. |
+
+* Questions for when the group is green
+
+- How many packets must be in flight to keep a 20 ms path at 100 MB per second busy? What does a limit of 1024 mean across an ocean?
+- Why is resending every packet older than 200 ms correct but wasteful?
+- Why does the sender not need the lost ACKs for seq 0 to 6 once cum=8 arrives?
+- If stdin delivers a few bytes per second, does your sender still answer ACKs and resend on time?
+- Why must a sender ignore a limit lower than the one it has?

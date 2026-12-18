@@ -1,0 +1,116 @@
+#+title: 7.1 Sender: pacing at what the link delivers
+#+startup: showall
+
+On a real path nobody tells your sender how fast to send: it has to find out, and the answer changes. From this stage on the suite puts a slower link with a queue between your sender and its receiver. This group builds the core of rate control: measure what the link delivers and pace at that. All cases test the sender, started without a rate (=[testee: send]=).
+
+|  Case | Title                                            |
+|-------+--------------------------------------------------|
+| 7.1.1 | a transfer gets through a bottleneck link        |
+| 7.1.2 | a 1 Mbit/s link isn't overrun                    |
+| 7.1.3 | a 4 Mbit/s link is at least half used            |
+| 7.1.4 | a 4 Mbit/s link gets used                        |
+| 7.1.5 | so does a 1 Mbit/s link with a 100 ms round trip |
+
+* What changes in the protocol, and why
+
+Nothing changes in the packets, only where the rate comes from. [[file:../../SPEC.org::*12. Sending rate][SPEC 12]] describes the second mode of the reference: it "measures how quickly acknowledgments confirm data and tracks the bottleneck with a simplified form of BBR".
+
+The suite's link forwards at 1 or 4 Mbit/s; faster arrivals wait in its queue, and a packet that would wait over 100 ms is dropped.
+
+#+begin_example
+ your sender ----> [ queue, at most 100 ms ] ----> receiver
+                     drains at 1 or 4 Mbit/s          |
+      ^                                                |
+      +------------------ ACK, after 40 or 100 ms -----+
+#+end_example
+
+Two numbers describe such a path: the bottleneck rate, and the shortest round trip, which is the one with an empty queue. Their product is what fits "in the pipe": 4 Mbit/s times 40 ms is about 16 full packets. Less in flight leaves the link idle; more only waits in the queue.
+
+The round trip comes from stage 4 ([[file:../../SPEC.org::*7.1 Round-trip time][SPEC 7.1]]). The bottleneck rate comes from the delivery rate: how many bytes the ACKs newly cover per unit of time. A sender faster than the link measures the link's rate; a slower one measures only its own rate. So the sender goes above its measurement now and then, briefly: if the ACKs report more, there was room; if not, it drops back below so the queue empties.
+
+Case 7.1.4, correct, on the 4 Mbit/s link:
+
+#+begin_example
+  3000.9 ms  you received  ACK       conn_id=d75b0705 cum=1184 limit=2208 ack_txn=1342 ack_delay=6us nbits=0
+  3001.5 ms  you sent      DATA      conn_id=d75b0705 seq=1203 txn=1362 +1200 bytes
+  3004.0 ms  you sent      DATA      conn_id=d75b0705 seq=1204 txn=1363 +1200 bytes
+...
+  5049.5 ms                (2.0-5.0 s: 3.91 Mbit/s through a 4 Mbit/s link (98%), median wait in the queue 4 ms, 0 packets dropped)
+#+end_example
+
+The last line, the suite's summary, is the first thing to read when a case of this stage fails.
+
+A sender from stage 5 usually passes 7.1.1 and stops at 7.1.2, because it sends as fast as the limit allows:
+
+#+begin_example
+7.1.2  FAIL  a 1 Mbit/s link isn't overrun  [testee: send]
+  between second 2 and 5 the 1 Mbit/s link dropped 96.1% of the testee's packets, expected 1% at
+    most
+  Your program should have: sent no faster than the 1 Mbit/s link could carry, so that from second 2
+                            to 5 it dropped at most 1% of the packets.
+  next: the sender can't know how fast the link is, so it measures it: how many bytes the ACKs newly
+        cover per unit of time is the delivery rate; pace at that rate, not at a built-in one, and
+        go above it only briefly, to find out whether more fits (spec 12)
+  ...
+  |   1613.6 ms  you sent      DATA      conn_id=9bef1fd5 seq=552 txn=4856 +1200 bytes
+  |   1613.7 ms  you sent      DATA      conn_id=9bef1fd5 seq=553 txn=4857 +1200 bytes
+  |   1613.7 ms  you sent      DATA      conn_id=9bef1fd5 seq=554 txn=4858 +1200 bytes
+#+end_example
+
+* What your program has to do now
+
+Started without a rate, your sender paces at a rate it measures. Started with a rate, it stays as in stage 6.
+
+Each ACK that newly covers packets gives a delivery-rate sample. The BBR draft's way: for the covered packet, compare how many bytes had been delivered when it was sent, and when, with the same two numbers now; the difference in bytes over the difference in time is the sample. A sample spanning less than the shortest round trip is better ignored.
+
+The estimate is the highest sample of roughly the last ten round trips, not an average: samples taken while the sender was slower than the link would drag an average down.
+
+The sender paces mostly at the estimate. Now and then, for about one round trip, it paces about a quarter above it, then for about one round trip somewhat below it, so the queue built during the probe drains.
+
+It also allows enough data in flight, more than the rate times the shortest round trip (the reference allows twice that), or on the 100 ms path it waits for ACKs instead of sending.
+
+Before the first sample it starts with a small guess, a few packets per round trip. How fast it grows is [[file:7.2-sender-fast-start.org][chapter 7.2]]; here two seconds are enough.
+
+* Where it lands in your code
+
+The samples come from the code that handles an ACK: it already finds out which packets are newly covered, cumulatively and by the bitmap, and it already takes round-trip samples. For a covered packet, a sample needs to know what had been delivered when that packet went out, and when.
+
+The pacing from stage 6 stays. Its rate now follows the estimate, times a factor that is mostly 1 and briefly above or below. The decision whether a packet may go out also checks the amount of data in flight: packets sent and not yet covered or declared lost.
+
+* The first step
+
+Run =fpt next 7=. If 7.1.1 passes, 7.1.2 is where the measurement starts: take delivery-rate samples from the ACKs, pace at the highest recent one, and log it to stderr to compare with the link's 1 Mbit/s.
+
+* C you'll need
+
+*Units and division.* A sample is bytes per microsecond; the pacing wants bits per second. Pick one unit and convert in one place. Guard against an interval of 0, which happens when two ACKs arrive within the same microsecond: integer division by zero crashes, and floating point gives infinity, which then becomes the rate.
+
+#+begin_src c
+/* a cyclist's speed in meters per hour, from meters and milliseconds */
+int64_t speed_m_per_h(int64_t meters, int64_t ms)
+{
+  if (ms <= 0) return -1;              /* no time passed: no measurement */
+  return meters * 3600000 / ms;        /* multiply first, in 64 bits */
+}
+#+end_src
+
+*Counting delivered bytes.* A running count of all bytes ever delivered, in a 64-bit unsigned type, never wraps in practice; a sample is the difference of two readings.
+
+Free reading: the BBR draft's [[https://datatracker.ietf.org/doc/html/draft-ietf-ccwg-bbr#name-algorithm-overview][Algorithm Overview]] and [[https://datatracker.ietf.org/doc/html/draft-ietf-ccwg-bbr#name-delivery-rate-samples][Delivery Rate Samples]], and [[https://beej.us/guide/bgnet/html/#poll][Beej's Guide 7.2: poll(), synchronous I/O multiplexing]].
+
+* Why it breaks
+
+| What the suite says                                                                                   | Usual cause                                                                  | Where to look                                                |
+|-------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------+--------------------------------------------------------------|
+| =between second 2 and 5 the 1 Mbit/s link dropped 96.1% of the testee's packets, expected 1% at most= | No rate control: the sender sends as fast as the limit allows.               | Where the pacing rate comes from in the mode without a rate. |
+| =between second 2 and 5 the 1 Mbit/s link dropped 74.4% of the testee's packets, expected 1% at most= | A built-in rate (here about 4 Mbit/s) that the link can't carry.             | Where the pacing rate comes from.                            |
+| =0.99 Mbit/s came through a 4 Mbit/s link between second 2 and 5, expected at least 2.0=              | The sender never sends above its measurement, so the measurement can't grow. | The probing above the estimate.                              |
+| =0.41 Mbit/s came through a 4 Mbit/s link between second 2 and 5, expected at least 3.2=              | The pacing rate is an average or a fraction of the samples, not the highest. | How the estimate is formed from the samples.                 |
+| =0.54 Mbit/s came through a 1 Mbit/s link between second 2 and 5, expected at least 0.8=              | The data allowed in flight is too small for a 100 ms round trip.             | The limit on data in flight.                                 |
+
+* Questions for when the group is green
+
+- Why can't the measured delivery rate be higher than the link's rate? What could make a single sample too high?
+- What does the "median wait in the queue" tell you that the throughput doesn't?
+- What would happen with exactly the rate times the round trip in flight? With ten times as much?
+- Two senders like yours share one link. What do you expect?

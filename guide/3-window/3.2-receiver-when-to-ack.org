@@ -1,0 +1,101 @@
+#+title: 3.2 Receiver: when to ACK
+#+startup: showall
+
+The protocol allows fewer ACKs than one per DATA packet, within strict bounds. This group checks those bounds: how long an ACK may be held back, which events must be reported at once, and that a receiver with nothing to say stays quiet. A receiver that ACKs every packet right away may pass with little or no change. All cases test the receiver (=[testee: recv]=).
+
+| Case  | Title                                       |
+|-------+---------------------------------------------|
+| 3.2.1 | a lone packet is ACKed within 25 ms         |
+| 3.2.2 | a gap is reported right away                |
+| 3.2.3 | a filled gap is reported right away         |
+| 3.2.4 | eight packets in a row are ACKed right away |
+| 3.2.5 | an idle receiver stays quiet                |
+
+* What changes in the protocol, and why
+
+An ACK for every packet doubles the packets on the network. Since one cumulative ACK covers every packet before it, a receiver can collect a few packets and send one ACK without losing information. TCP calls this "delayed acknowledgment".
+
+Holding an ACK back has a price. Every millisecond of waiting looks like a longer path to the sender's round-trip measurement (chapter 4.3), and a hole reported late is repaired late. So [[file:../../SPEC.org::*6.2 When an ACK is sent][SPEC 6.2]] sets tight bounds:
+
+- Every DATA packet must be covered by an ACK no more than 2 ms after it arrives.
+- The ACK goes out at once when 8 DATA packets have arrived since the last ACK; when a packet isn't the one right after the highest seq seen so far (a gap has just opened or been filled); when a packet carries the FIN flag; and when a packet is discarded because of its seq.
+
+The =ack_delay= field ([[file:../../SPEC.org::*6.3 What the ACK says][SPEC 6.3]]) reports the delay: the microseconds between the arrival of the packet with the highest txn and the moment the ACK leaves. The sender subtracts it, so a 2 ms hold doesn't distort the round trip.
+
+While nothing arrives, the receiver sends nothing, except the keepalive: an ACK after 1 s without sending anything ([[file:../../SPEC.org::*10. Keepalive and idle timeout][SPEC 10]], stage 5).
+
+In case 3.2.4 eight packets arrive back to back, and the eighth triggers one ACK for all of them:
+
+#+begin_example
+     7.1 ms  you received  DATA      conn_id=5eed1234 seq=0 txn=0 +5 bytes
+     ...
+     7.1 ms  you received  DATA      conn_id=5eed1234 seq=7 txn=7 +5 bytes
+     7.1 ms  you sent      ACK       conn_id=5eed1234 cum=8 limit=1031 ack_txn=7 ack_delay=1us nbits=0
+#+end_example
+
+The suite accepts 25 ms where the spec says 2 ms or "at once". A receiver that holds its ACKs much longer fails the first case:
+
+#+begin_example
+3.2.1  FAIL  a lone packet is ACKed within 25 ms  [testee: recv]
+  the ACK with cum=1 took 60 ms, the limit here is 25 ms
+  Your program should have: ACKed the DATA packet within 25 ms of its arrival.
+  next: every DATA packet is ACKed no more than 2 ms after it arrives; holding an ACK back to save
+        packets is fine only within that time (spec 6.2)
+  ...
+  |      7.2 ms  you received  DATA      conn_id=5eed1234 seq=0 txn=0 +5 bytes
+  |     67.4 ms  you sent      ACK       conn_id=5eed1234 cum=1 limit=1025 ack_txn=0 ack_delay=60001us nbits=0
+#+end_example
+
+* What your program has to do now
+
+Two behaviours are correct, and the cases accept both.
+
+The simple one: ACK every DATA packet right after handling it, with ack_delay close to 0. That meets every bound by construction. Then the receiver only has to keep quiet while nothing arrives.
+
+The economical one: after each DATA packet, decide whether an ACK must go out now (the four triggers above). If not, the ACK goes out no later than 2 ms after the oldest unacknowledged packet arrived, or earlier if another packet triggers it.
+
+Either way, ack_delay is the time since the packet with the highest txn arrived, and a receiver with nothing new to acknowledge sends nothing but the keepalive. ACKs on a short fixed period break that.
+
+* Where it lands in your code
+
+With the simple behaviour nothing moves; check only that nothing sends ACKs while the connection is idle.
+
+With the economical one, the decision lands where your packet loop handles a DATA packet, at the point that used to send the ACK. Your receiver then has to know, at any moment, whether an ACK is owed and when it is due. And its wait for the next datagram must also end when an owed ACK is due, even if no packet comes. That is the deadline technique your sender uses for resending.
+
+* The first step
+
+Run =fpt next 3.2=. If your receiver ACKs every packet at once, 3.2.1 passes as it is. If it holds ACKs back, an owed ACK must go out when it is due, whether or not another packet arrives.
+
+* C you'll need
+
+*Waiting until a deadline.* With =poll=, the timeout is the time left until the owed ACK is due, never negative; with no ACK owed, the time until the keepalive. [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]] has the pattern, including =EINTR=.
+
+*Microseconds.* ack_delay is finer than the milliseconds =poll= takes. Read the clock into a signed 64-bit integer, with the multiplication in 64 bits:
+
+#+begin_src c
+struct timespec ts;
+clock_gettime(CLOCK_MONOTONIC, &ts);
+int64_t now_us = (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+int64_t lap_us = now_us - started_us;   /* a stopwatch lap */
+#+end_src
+
+*Rounding up for poll.* 300 microseconds divided by 1000 is 0 ms, and =poll= with 0 returns at once, so the loop spins until the deadline. Round up to the next whole millisecond.
+
+Free reading: [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6.3][RFC 9293, section 3.8.6.3: Delayed Acknowledgments]] and [[https://beej.us/guide/bgnet/html/#poll][Beej's Guide 7.2: poll()]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =the ACK with cum=1 took 60 ms, the limit here is 25 ms= | The owed ACK waits far longer than 2 ms. | The deadline for an owed ACK. |
+| =no ACK with cum=1 within 200 ms, and no ACK at all= | The receiver waits for more packets before it ACKs, with no deadline. | The wait for the next datagram: it needs a timeout while an ACK is owed. |
+| =the ACK after a gap opened took 100 ms, the limit here is 25 ms= | A packet that opens a gap waits like one in order. | The decision whether an ACK goes out now. |
+| =the ACK with cum=8 took 30 ms, the limit here is 25 ms= | Packets since the last ACK aren't counted, or the count isn't reset. | Where an ACK is sent and where packets are counted. |
+| =7 ACKs arrived in 700 ms although nothing was sent= | A timer sends ACKs on a short period, or an owed ACK is never cleared. | Any periodic sending in the loop. |
+
+* Questions for when the group is green
+
+- Why must a packet that opens a gap be acknowledged at once, while a packet in order may wait?
+- What would a sender's round-trip measurement look like if a receiver held its ACKs for 40 ms and reported 0?
+- Why 8 packets, and not 2 or 100?
+- On which kind of link would ACKing every packet instead of every second one matter?

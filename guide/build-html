@@ -1,0 +1,132 @@
+#!/bin/sh
+# Builds one HTML page from the whole guide: README, every chapter in suite order,
+# the C notes, and SPEC.org, with a table of contents and working links between them.
+#
+# usage: guide/build-html [output.html]      (default: guide/farpipe-guide.html)
+#
+# Uses Emacs (org export) if it is installed, otherwise pandoc. The test suite itself
+# needs neither.
+
+set -eu
+
+guide=$(cd "$(dirname "$0")" && pwd)
+suite=$(dirname "$guide")
+out=${1:-$guide/farpipe-guide.html}
+case $out in /*) ;; *) out=$(pwd)/$out ;; esac
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/farpipe-guide.XXXXXX")
+trap 'rm -rf "$work"' EXIT INT TERM
+book=$work/farpipe-guide.org
+
+# Chapters: guide/<stage>/<group>-<name>.org, in version order (2.2 before 2.10).
+chapters=$(find "$guide" -mindepth 2 -name '*.org' | sort -V)
+
+# Print an Org file without its #+ keywords, its headings demoted by $2 levels, and
+# its links rewritten to point inside the book. With $3 = spec, every numbered heading
+# gets the CUSTOM_ID spec-N-M, so that links to SPEC sections have a target.
+part() {
+  awk -v shift_by="$2" -v mode="${3:-}" '
+    BEGIN { stars = ""; for (i = 0; i < shift_by; i++) stars = stars "*" }
+    /^#\+(begin|BEGIN)_/ { inblock = 1 }
+    /^#\+(end|END)_/     { inblock = 0; print; next }
+    inblock { print; next }
+    /^#\+(title|startup|options|TITLE|STARTUP|OPTIONS):/ { next }
+    /^\*+ / {
+      print stars $0
+      if (mode == "spec" && match($0, /^\*+ [0-9]+(\.[0-9]+)?/)) {
+        num = substr($0, RSTART, RLENGTH); sub(/^\*+ /, "", num); gsub(/\./, "-", num)
+        print ":PROPERTIES:"; print ":CUSTOM_ID: spec-" num; print ":END:"
+      }
+      next
+    }
+    { print }
+  ' "$1" | sed -E \
+    -e 's/\[\[file:[^]]*SPEC\.org::\*([0-9]+)\.([0-9]+) [^]]*\]/[[#spec-\1-\2]/g' \
+    -e 's/\[\[file:[^]]*SPEC\.org::\*([0-9]+)\. [^]]*\]/[[#spec-\1]/g' \
+    -e 's/\[\[file:[^]]*SPEC\.org\]/[[#spec]/g' \
+    -e 's/\[\[file:[^]]*c-notes\.org::#([^]]*)\]/[[#\1]/g' \
+    -e 's/\[\[file:[^]]*c-notes\.org\]/[[#c-notes]/g' \
+    -e 's/\[\[file:[^]]*README\.org\]/[[#about]/g' \
+    -e 's/\[\[file:([^]]*\/)?([^]\/]+)\.org\]/[[#ch-\2]/g'
+}
+
+title_of() { sed -n 's/^#+title: *//p' "$1" | head -n 1; }
+
+# The stage titles come from the contents table in README.org.
+stage_title() {
+  awk -F'|' -v n="$1" '{ s = $2; g = $3; gsub(/ /, "", s); gsub(/ /, "", g) }
+    s == n && g == "" { t = $4; sub(/^ +/, "", t); sub(/ +$/, "", t); print t; exit }' "$guide/README.org"
+}
+
+style='<style>
+body { max-width: 52em; margin: 2em auto; padding: 0 1em; font-family: Georgia, serif; line-height: 1.5; color: #222; }
+h1, h2, h3, h4, #table-of-contents { font-family: Helvetica, Arial, sans-serif; }
+pre, code { font-family: Menlo, Consolas, monospace; font-size: 0.85em; }
+pre { background: #f6f6f6; border: 1px solid #ddd; padding: 0.6em; overflow-x: auto; }
+table { border-collapse: collapse; margin: 1em 0; font-size: 0.9em; }
+td, th { border: 1px solid #ccc; padding: 0.3em 0.5em; vertical-align: top; text-align: left; }
+</style>'
+
+{
+  echo "#+title: The farpipe guide"
+  echo "#+options: toc:3 num:nil ^:nil author:nil date:nil"
+  echo
+  echo "* About this guide"
+  echo ":PROPERTIES:"
+  echo ":CUSTOM_ID: about"
+  echo ":END:"
+  part "$guide/README.org" 1
+  stage=
+  for chapter in $chapters; do
+    dir=$(basename "$(dirname "$chapter")")
+    number=${dir%%-*}
+    if [ "$number" != "$stage" ]; then
+      stage=$number
+      echo
+      echo "* Stage $stage: $(stage_title "$stage")"
+    fi
+    echo
+    echo "** $(title_of "$chapter")"
+    echo ":PROPERTIES:"
+    echo ":CUSTOM_ID: ch-$(basename "$chapter" .org)"
+    echo ":END:"
+    part "$chapter" 2
+  done
+  echo
+  echo "* C notes"
+  echo ":PROPERTIES:"
+  echo ":CUSTOM_ID: c-notes"
+  echo ":END:"
+  part "$guide/c-notes.org" 1
+  echo
+  echo "* $(title_of "$suite/SPEC.org") (SPEC.org)"
+  echo ":PROPERTIES:"
+  echo ":CUSTOM_ID: spec"
+  echo ":END:"
+  part "$suite/SPEC.org" 1 spec
+} > "$book"
+
+if command -v emacs >/dev/null 2>&1; then
+  printf '%s\n' "$style" > "$work/style.html"
+  emacs --batch -Q "$book" --eval "
+    (progn
+      (require 'ox-html)
+      (setq org-export-use-babel nil
+            org-html-validation-link nil
+            org-html-head-include-default-style t
+            org-html-head (with-temp-buffer
+                            (insert-file-contents \"$work/style.html\")
+                            (buffer-string)))
+      (org-html-export-to-html))" 2>"$work/emacs.log" || { cat "$work/emacs.log" >&2; exit 1; }
+  grep -i 'warning\|error\|unable to resolve' "$work/emacs.log" >&2 || true
+  mv "$work/farpipe-guide.html" "$out"
+elif command -v pandoc >/dev/null 2>&1; then
+  printf '%s\n' "$style" > "$work/style.html"
+  pandoc -f org -t html5 --standalone --toc --toc-depth=3 \
+    --include-in-header="$work/style.html" -o "$out" "$book"
+else
+  echo "build-html: needs emacs or pandoc; neither is installed" >&2
+  exit 1
+fi
+
+echo "wrote $out"

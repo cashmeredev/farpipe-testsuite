@@ -1,0 +1,21 @@
+# Copy this into the project you're testing and name it fptest.toml.
+# Commands run in the config file's directory.
+# The suite fills in {port}, {port2}, {host}, and {rate}.
+# Remove or comment out any role you haven't built yet. Its cases get skipped.
+
+[testee]
+tcp_echo = ["./build/tcp_echo", "{port}"]
+udp_echo = ["./build/udp_echo", "{port}"]
+recv     = ["./build/fp_recv", "{port}"]
+send     = ["./build/fp_send", "{host}", "{port}"]
+send_fixed = ["./build/fp_send", "--rate", "{rate}", "{host}", "{port}"]   # stage 6
+send_stats = ["./build/fp_send", "--stats", "{host}", "{port}"]            # stage 9
+echo       = ["./build/fp_echo", "{port}"]                                 # stage 9
+echo2      = ["./build/fp_echo2", "{port}", "{port2}"]                     # stage 9
+
+[run]
+cases = ["*"]
+exclude-cases = []
+outdir = "reports"
+testee-memory-mb = 2048   # 0 turns the limit off, which AddressSanitizer needs
+max-received-mb = 256

@@ -1,0 +1,108 @@
+#+title: 2.4 Sender: resending what isn't ACKed
+#+startup: showall
+
+So far the suite has acknowledged every packet your sender sent. From now on it doesn't always: it pretends that packets got lost, and your sender has to notice the missing ACK and send the packet again. This is the step that turns the protocol from "works on a good day" into "works". All cases of the group test the sender (=[testee: send]=).
+
+| Case  | Title                                                        |
+|-------+--------------------------------------------------------------|
+| 2.4.1 | a packet that isn't ACKed is sent again                      |
+| 2.4.2 | the resend waits at least 150 ms                             |
+| 2.4.3 | a resent packet has a new, higher txn                        |
+| 2.4.4 | it keeps resending until the ACK comes                       |
+| 2.4.5 | an ACK that doesn't cover the packet doesn't stop the resending |
+| 2.4.6 | the FIN is resent until it's ACKed                           |
+
+* What changes in the protocol, and why
+
+When an ACK doesn't arrive, the sender can't tell what happened: the DATA packet may have been lost, or the ACK, or both may be slow. All it can do is wait a reasonable time and send the packet again. If the packet had arrived after all, the receiver discards the duplicate and ACKs it again, as in chapter 2.1.
+
+"A reasonable time" is the retransmission timeout ([[file:../../SPEC.org::*7.3 Loss detected by timeout][SPEC 7.3]]). Too short, and the link fills with copies of packets that were merely slow; too long, and every loss stalls the stream. Stage 4 computes it from measured round trips, with a floor of 200 ms; until then, a fixed 200 ms is enough. The suite accepts any wait of at least 150 ms and expects the copy within 1.5 seconds.
+
+A resent packet keeps its seq and its payload, since it is the same piece of the stream. It gets the next txn, like every transmission ([[file:../../SPEC.org::*3.1 DATA][SPEC 3.1]]). When the ACK comes back with =ack_txn=3=, the sender knows which copy arrived; stage 4 measures round trips with that.
+
+The sender resends as long as no ACK covers the packet. An ACK whose cum is not past the packet's seq changes nothing; a receiver sends such ACKs, for example as a keepalive (stage 5). The FIN is a DATA packet like any other, so all of this applies to it too ([[file:../../SPEC.org::*9. End of stream and closing][SPEC 9]]).
+
+Case 2.4.4, in which the suite treats the first three copies of seq 0 as lost:
+
+#+begin_example
+     3.4 ms  you sent      DATA      conn_id=1f4f69b9 seq=0 txn=0 +14 bytes
+     3.4 ms                (the suite treats seq=0 txn=0 as lost)
+   206.4 ms  you sent      DATA      conn_id=1f4f69b9 seq=0 txn=1 +14 bytes
+   ...
+   611.8 ms  you sent      DATA      conn_id=1f4f69b9 seq=0 txn=3 +14 bytes
+   611.9 ms  you received  ACK       conn_id=1f4f69b9 cum=1 limit=1025 ack_txn=3 ack_delay=22us nbits=0
+   612.0 ms  you sent      DATA      conn_id=1f4f69b9 seq=1 txn=4 flags=FIN
+#+end_example
+
+The copies come about 200 ms apart, each with the same seq and payload and the next txn; the FIN after them gets txn 4, because txn counts every transmission.
+
+A sender that passes chapter 2.3 but never resends stops here:
+
+#+begin_example
+2.4.1  FAIL  a packet that isn't ACKed is sent again  [testee: send]
+  no second copy of DATA seq=0 within 1500 ms
+  Your program should have: sent seq 0 again within 1.5 s, with the same payload, because no ACK
+                            came for it.
+  next: when no ACK has covered a packet for a while (200 ms in the reference), send it again: the
+        packet or its ACK may have been lost (spec 7.3)
+  ...
+  |      2.4 ms  you sent      SYN       conn_id=e48cc94f
+  |      2.5 ms  you received  SYNACK    conn_id=e48cc94f
+  |      2.6 ms  you sent      DATA      conn_id=e48cc94f seq=0 txn=0 +14 bytes
+#+end_example
+
+* What your program has to do now
+
+Each time the sender transmits a DATA packet, new or resent, that packet becomes due again 200 ms later. While the sender waits for an ACK, it never waits past that moment. When the moment comes and no ACK has covered the packet, it sends the same seq with the same payload and the next txn, and the packet is due again 200 ms later. There is no limit on the number of copies in this stage.
+
+An ACK that covers the packet ends the waiting, as in chapter 2.3. An ACK that doesn't is read and otherwise ignored, and it doesn't postpone the next resend: if every incoming datagram restarted the 200 ms, a stream of useless ACKs could keep the sender from ever resending.
+
+The FIN is resent the same way until an ACK covers it, and only then does the sender exit.
+
+* Where it lands in your code
+
+The place where your sender waits for an ACK already has a timeout. Until now it only had to be long enough; now it is the time left until the packet in flight is due again. Your sender already resends the SYN on a schedule during the handshake, so it has met this idea once.
+
+Running out of time is now a third outcome of the wait, next to "an ACK covered the packet" and "it didn't", and it leads to a resend.
+
+To resend a packet, its payload must still be at hand until an ACK covers it, even while the sender reads further.
+
+* The first step
+
+Case 2.4.1 only checks that seq 0 comes a second time, with the same payload, within 1.5 seconds when no ACK arrives.
+
+* C you'll need
+
+*A clock for deadlines.* Use =clock_gettime(CLOCK_MONOTONIC, ...)=: it never jumps. The wall clock (=time=, =CLOCK_REALTIME=) can be set back or forward while your program runs, and a deadline computed from it moves along.
+
+*Deadline versus timeout.* Store the moment something is due, not how long to wait. Right before each wait, compute the time left; if it is negative, use 0. A timeout of -1 passed to =poll= means "wait forever".
+
+#+begin_src c
+int64_t left = boil_at - now_ms();   /* the egg timer from the kitchen */
+if (left < 0) left = 0;
+int ready = poll(&p, 1, (int)left);  /* 0: time is up */
+#+end_src
+
+[[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]] has a complete example, including =EINTR=.
+
+*Time arithmetic.* Keep times in a signed 64-bit integer, so a difference can go below 0. Converting =tv_sec= to milliseconds needs the multiplication in 64 bits: cast before you multiply.
+
+Free reading: [[https://beej.us/guide/bgnet/html/#blocking][Beej's Guide 7.1: Blocking]], [[https://beej.us/guide/bgnet/html/#poll][Beej's Guide 7.2: poll(), synchronous I/O multiplexing]], [[https://beej.us/guide/bgnet/html/#pollman][Beej's Guide 9.17: poll()]], and [[https://man7.org/linux/man-pages/man2/clock_gettime.2.html][clock_gettime(2)]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =no second copy of DATA seq=0 within 1500 ms= | The sender waits for an ACK without a time limit, or does nothing when the time runs out. | The wait for an ACK and what follows it. |
+| =the second copy of seq=0 has a different payload= | The packet's bytes were overwritten by the next read from stdin before an ACK covered it. | Where the payload of the packet in flight is kept. |
+| =seq=0 was resent after 51 ms, that's too eager (expected 200 ms or more)= | The timeout is too short, in the wrong unit, or the resend happens on any wakeup. | The timeout; the condition for a resend. |
+| =the second copy of seq=0 has txn=0, the first had txn=0: a retransmission needs a new, higher txn= | The packet is sent again with its old txn. | Where txn is assigned: on every transmission. |
+| =no second copy of DATA seq=0 after an ACK that acknowledged nothing within 1500 ms= | Any ACK is taken as covering the packet. | The comparison of cum with the packet's seq. |
+| =the FIN came once; the suite treated every copy as lost, and no further copy followed within 3 s= | The FIN is sent in a way that doesn't take part in resending. | How the FIN is sent compared with the data packets. |
+
+* Questions for when the group is green
+
+- What goes wrong if the timeout is much shorter than the round trip? Much longer?
+- What would the sender be unable to tell if a retransmission kept its txn?
+- Should a sender ever give up? What would it need to know, and what does SPEC 10 say?
+- Your handshake and your data transfer both resend on a timer. What do the two have in common, and where do they differ?

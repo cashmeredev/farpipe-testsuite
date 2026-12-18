@@ -1,0 +1,282 @@
+#+title: The farpipe protocol
+#+options: toc:2
+
+This document describes what a farpipe implementation puts on the wire and how it has to respond to what it receives. It was written from the reference implementation (=farpipe.c=). If the two ever disagree, the reference wins and this document has a bug.
+
+The test suite checks implementations against this document, and every case cites the section it's testing.
+
+Two terms are used deliberately. *Must* marks a requirement the suite checks. A *reference value* is what the reference does in a place where an implementation is free to choose. Cases that measure a reference value accept a range around it, and the case description gives the range.
+
+* 1. Overview
+
+farpipe carries one reliable, ordered byte stream in each direction between two UDP endpoints. Each UDP socket serves exactly one connection.
+
+- The *client* opens the connection and chooses its ID.
+- The *server* waits for a client and from then on talks only to that client.
+- Once the handshake is done, the two sides are peers. Either one can send data, and each acknowledges what it receives.
+
+All integers on the wire are unsigned and big-endian (network byte order).
+
+Sequence numbers and transmission numbers are 32 bits wide and wrap around, so they're compared by their difference: =a= comes before =b= when =a - b=, interpreted as a signed 32-bit integer, is negative.
+
+* 2. Packet header
+
+Every packet starts with the same 16 bytes.
+
+| Offset | Size | Field     | Meaning                             |
+|--------+------+-----------+-------------------------------------|
+|      0 |    1 | version   | always 1                            |
+|      1 |    1 | type      | [[* 3. Packet types]]                   |
+|      2 |    1 | flags     | bit field, see below                |
+|      3 |    1 | reserved  | 0                                   |
+|      4 |    4 | =conn_id= | connection ID, chosen by the client |
+|      8 |    4 | seq       | depends on the type                 |
+|     12 |    4 | txn       | depends on the type                 |
+
+Flags:
+
+| Value | Name    | Used on | Meaning                                               |
+|-------+---------+---------+-------------------------------------------------------|
+|     1 | FIN     | DATA    | this is the last packet of the stream                 |
+|     2 | LIMITED | DATA    | the sender is being held back by the receiver's limit |
+
+A sender must zero every field its packet type doesn't use: the reserved byte, unused flag bits, and =seq= and =txn= on packet types that don't define them.
+
+** 2.1 Packets to ignore
+
+A receiver must silently drop a datagram, with no reply and no change in state, if any of the following is true:
+
+- It's shorter than 16 bytes.
+- Its version isn't 1.
+- Its =conn_id= doesn't match the connection's (once there is a connection).
+- It comes from an address other than the peer's (once there is a peer).
+
+Dropping a packet also means surviving it. No datagram, whatever it contains, may crash an implementation.
+
+* 3. Packet types
+
+| Value | Name        | Length           | seq                 |                 txn |
+|-------+-------------+------------------+---------------------+---------------------|
+|     1 | SYN         | 16               | 0                   |                   0 |
+|     2 | SYNACK      | 16               | 0                   |                   0 |
+|     3 | DATA        | 16 + payload     | sequence number     | transmission number |
+|     4 | ACK         | 16 + 20 + bitmap | 0                   |                   0 |
+|     5 | PROBE       | 16 + probe size  | probe size          |                   0 |
+|     6 | =PROBE_ACK= | 16               | probe size received |                   0 |
+
+Packets of any other type are ignored.
+
+** 3.1 DATA
+
+The payload follows the header and is 0 to 1456 bytes long. A DATA packet with more than 1456 bytes of payload is ignored.
+
+- =seq= says where the payload belongs in the stream. The first packet of a stream has seq 0, the next has seq 1, and so on. It counts packets, not bytes.
+- =txn= counts transmissions. The first DATA packet a side sends has txn 0, and every DATA packet it sends after that, whether new or resent, has a txn one higher than the last.
+
+A retransmitted packet keeps its seq and its payload and gets a new txn. Having both numbers lets an acknowledgment say exactly which copy of a packet arrived.
+
+** 3.2 ACK
+
+Following the header:
+
+| Offset | Size | Field    | Meaning                                                           |
+|--------+------+----------+-------------------------------------------------------------------|
+|      0 |    4 | cum      | every packet with a seq before cum has arrived; cum itself hasn't |
+|      4 |    4 | limit    | the peer may send packets with a seq before limit                 |
+|      8 |    4 | txn      | highest transmission number received so far                       |
+|     12 |    4 | ack_delay | microseconds between receiving that txn and sending this ACK      |
+|     16 |    2 | nbits    | bitmap length in bits: a multiple of 8, at most 8192              |
+|     18 |    2 | reserved | 0                                                                 |
+|     20 |    … | bitmap   | nbits / 8 bytes                                                   |
+
+Bit =i= of the bitmap, counting from 0, stands for the packet with seq =cum + 1 + i=. A set bit means that packet has arrived. Bit 0 is the most significant bit of the first byte, bit 7 is the least significant bit of the first byte, and bit 8 is the most significant bit of the second byte.
+
+There is no bit for =cum= itself, since it's missing by definition.
+
+The bitmap extends up to the highest seq received. If that would take more than 8192 bits, the bitmap covers the lowest 8192 packets after cum.
+
+An ACK is ignored if its body is shorter than 20 bytes, or shorter than =20 + nbits / 8= bytes.
+
+** 3.3 PROBE and PROBE_ACK
+
+See section 11.
+
+* 4. Opening a connection
+
+** 4.1 Handshake
+
+1. The client picks a random 32-bit conn_id and sends a SYN carrying it. The ID must come from a source of randomness, so that two connections opened moments apart get different IDs.
+2. The server replies with a SYNACK carrying the same conn_id. From then on it talks only to the address the SYN came from.
+3. The connection is open for the server as soon as it has sent the SYNACK, and for the client as soon as it has received an answer.
+
+Until a server has a connection, only a SYN can open one. Everything else is ignored.
+
+** 4.2 The client waits for an answer
+
+The client resends the SYN, unchanged, for as long as no answer arrives. It waits 250 ms before the first retry, and the wait doubles each time up to a maximum of 8 s: 250 ms, 500 ms, 1 s, 2 s, 4 s, 8 s, 8 s, and so on.
+
+The handshake is complete when the client receives a SYNACK with its conn_id. A DATA or ACK packet with its conn_id counts too, because the SYNACK may have been lost while the server is already talking. Once the handshake is complete, the client stops sending SYNs.
+
+A SYNACK that section 2.1 says to ignore doesn't complete the handshake.
+
+If the server's port is closed, the client's kernel receives an ICMP error, and a connected UDP socket reports it as =ECONNREFUSED= on a later call. That's not a reason to give up. The client keeps resending the SYN.
+
+If no answer has arrived by the time the connect timeout expires, the client gives up and reports an error. Reference value: 10 s.
+
+** 4.3 A lost SYNACK
+
+A server that receives its connection's SYN again, at any point, replies with another SYNACK.
+
+A client ignores SYNs.
+
+** 4.4 One connection per socket
+
+A server has one connection. After the handshake it ignores:
+
+- packets from any other address, whatever their conn_id
+- packets from its peer that carry a different conn_id
+
+* 5. Sending data
+
+- Each side sends its stream as DATA packets with seq 0, 1, 2, and so on.
+- A packet carries at most the current payload size. That's 1200 bytes until probing has confirmed something larger (section 11), and never more than
+  1456. A packet may carry less.
+- A side must not send a packet for the first time unless its seq is before the peer's limit (section 8).
+- The last packet of the stream has the FIN flag set (section 9).
+
+A packet remains the sender's responsibility until an ACK covers it, meaning its seq is before =cum= or its bit in the bitmap is set.
+
+The sender must ignore an ACK that acknowledges something it never sent: one whose =cum= is past the next seq it would send, or whose =txn= isn't before the next txn it would use.
+
+* 6. Acknowledging data
+
+** 6.1 What the receiver does with a DATA packet
+
+- If the seq is before cum (an old duplicate), or isn't before the limit the receiver has announced, the payload is discarded.
+- If the receiver already holds that packet, the payload is discarded.
+- Otherwise the packet is stored.
+
+The receiver delivers the stream to the application in order and exactly once.
+
+** 6.2 When an ACK is sent
+
+Every DATA packet that arrives must result in an ACK no more than 2 ms after its arrival. One ACK can cover many packets.
+
+The receiver sends an ACK immediately, without waiting, when:
+
+- 8 DATA packets have arrived since its last ACK
+- a packet arrives that isn't the one right after the highest seq seen so far (a gap has opened, or one has been filled)
+- a packet with the FIN flag arrives
+- a packet arrives that it discarded because of its seq (an old duplicate, or one past the limit)
+
+The timings are reference values. Cases that measure them leave room for scheduling delays.
+
+** 6.3 What the ACK says
+
+- =cum=: the first seq that's still missing.
+- =limit=: see section 8.
+- =txn=: the highest txn of any DATA packet received, regardless of its seq.
+- =ack_delay=: how long ago that packet arrived, in microseconds. The sender subtracts it from its round-trip measurement.
+- bitmap: see section 3.2.
+
+Before any DATA packet has arrived, an ACK has cum 0, txn 0, ack_delay 0, and no bitmap.
+
+* 7. Detecting loss
+
+This section describes what the reference does. The suite checks the visible result: what gets resent, and when.
+
+** 7.1 Round-trip time
+
+When an ACK reports a higher txn than any ACK before it, the sender knows which transmission that was and when it went out. The time elapsed since then is a round-trip sample. =ack_delay= is subtracted from it as long as the result doesn't drop below the smallest sample seen so far.
+
+The handshake gives the client its first sample: the time from sending the SYN to receiving the answer that completes the handshake (section 4.2). This way the timeout fits the path before the first ACK arrives. If the SYN was sent more than once, the answer can't be matched to one of the copies, and the handshake gives no sample. A server takes its first sample from the first ACK.
+
+From these samples the sender maintains a smoothed round-trip time (=srtt=) and its variation (=rttvar=) the same way TCP does (RFC 6298, section 2). The first sample sets srtt to the sample and rttvar to half of it. Each later one gives =rttvar = 3/4 rttvar + 1/4 |srtt - sample|= and =srtt = 7/8 srtt + 1/8 sample=.
+
+** 7.2 Loss detected from acknowledgments
+
+A packet in flight is considered lost when a transmission sent after it has been acknowledged and either of these is true:
+
+- the highest acknowledged txn is at least 3 ahead of the packet's txn
+- the packet has been outstanding for more than 9/8 of the round-trip time plus 1 ms
+
+This is QUIC's rule (RFC 9002, section 6.1). A lost packet is resent with a new txn, and retransmissions go out ahead of new data.
+
+A packet that gets acknowledged after being declared lost is simply done.
+
+** 7.3 Loss detected by timeout
+
+When packets are in flight and no ACK has acknowledged anything new for one retransmission timeout, every packet that has been outstanding longer than the timeout is considered lost.
+
+The timeout is =srtt + 4 rttvar + 2 ms=, with a floor of 200 ms. It doubles after each consecutive timeout, up to a factor of 64, and drops back to the base value as soon as an ACK acknowledges something new.
+
+* 8. Flow control
+
+The =limit= field of an ACK tells the sender how far it may go: it may send packets whose seq is before limit. Until the first ACK arrives, the limit is 1024.
+
+The limit only ever moves forward. A sender ignores a limit that's before the one it already has.
+
+The receiver computes the limit as the seq of the first packet its application hasn't fully read yet, plus the size of its window in packets. The window starts at 1024 packets.
+
+A sender that sends the last packet the limit allows (=seq + 1 = limit=) while it still has more to send sets the LIMITED flag on that packet. A receiver that sees the flag while its application is keeping up with reading doubles its window and announces the new limit right away. Reference value for the largest window: 131072 packets.
+
+As the application reads and the limit advances, the receiver sends an ACK periodically so a waiting sender finds out. Reference value: after every 64 packets read.
+
+* 9. End of stream and closing
+
+A side ends its stream with a DATA packet that has the FIN flag set. Its seq is one past the last packet that carried data. The reference sends the FIN as a separate packet with no payload, but a receiver must also accept a FIN flag on a packet that carries payload.
+
+The FIN is acknowledged and retransmitted like any other DATA packet. The receiver reports end of stream to its application once it has delivered everything before the FIN.
+
+Each direction ends independently. A side that has sent its FIN keeps receiving and acknowledging.
+
+A side that's closing waits until everything it sent, FIN included, has been acknowledged. After that it lingers briefly and keeps answering: if its last ACK was lost, the peer will resend its FIN and should get a reply. Reference value: until the peer has been quiet for two round trips plus 2 ms (at least 20 ms, at most 1 s), and no longer than 3 s in total.
+
+* 10. Keepalive and idle timeout
+
+A side that hasn't sent anything for 1 s sends an ACK.
+
+A side that hasn't received a valid packet for its connection within the idle timeout treats the connection as dead and reports an error. Reference value: 15 s.
+
+* 11. Path MTU probing
+
+Every packet is sent with the "don't fragment" bit set. The payload size starts at 1200 bytes, which fits any path with an MTU of 1280 or more.
+
+To find out whether a larger size gets through, a side sends a PROBE: a header with =seq= set to the size being tested, followed by that many bytes of zero padding. The peer answers every PROBE with a PROBE_ACK, a bare header whose =seq= is the number of bytes it received after the header.
+
+A PROBE_ACK for the size being tested confirms it. From then on, new DATA packets may carry up to that many bytes.
+
+How the reference searches:
+
+- The search starts when the connection opens and runs again every 10 minutes.
+- The first size it tries is the largest the local interface allows, capped at 1456. After that it tries the midpoint between the largest confirmed size and the smallest size that failed, until the two are less than 8 bytes apart. The distance counts from the largest size still possible, which is one below the smallest size that failed: with 1296 confirmed and 1304 failed, 1303 is less than 8 above 1296, so the search ends at 1296.
+- A PROBE is resent if no answer arrives within twice the round-trip time plus 2 ms (at least 100 ms). After three unanswered tries, that size is considered too large.
+- Black hole detection: if three retransmission timeouts occur in a row while the payload size is above 1200, the side falls back to 1200, stops probing, and allows fragmentation.
+
+* 12. Sending rate
+
+How fast a side sends is up to that side, and nothing on the wire carries it. The reference has two modes:
+
+- Fixed: it sends at a configured rate, evenly paced. The rate counts every byte of every DATA packet, header included, and a retransmission counts like any other packet. It never sends a burst larger than what the rate allows in 1 ms (with a minimum of two packets), not even after a pause.
+- Probe: it measures how quickly acknowledgments confirm data and tracks the bottleneck with a simplified form of BBR (Cardwell et al., "BBR: Congestion-Based Congestion Control", ACM Queue, 2016).
+
+In both modes, a loss means "send this packet again" and nothing more. Loss doesn't change the rate.
+
+* 13. Quick reference
+
+| What                                 | Value                              |
+|--------------------------------------+------------------------------------|
+| Version                              | 1                                  |
+| Header                               | 16 bytes                           |
+| ACK body                             | 20 bytes plus bitmap               |
+| Initial payload size                 | 1200 bytes                         |
+| Maximum payload size                 | 1456 bytes                         |
+| Maximum bitmap size                  | 8192 bits                          |
+| Limit before the first ACK           | 1024                               |
+| First SYN retry                      | after 250 ms, doubling up to 8 s   |
+| Connect timeout                      | 10 s                               |
+| Maximum ACK delay                    | 2 ms                               |
+| Immediate ACK after                  | 8 DATA packets                     |
+| Minimum retransmission timeout       | 200 ms                             |
+| Keepalive                            | after 1 s without sending          |
+| Idle timeout                         | 15 s                               |

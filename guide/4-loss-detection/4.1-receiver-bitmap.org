@@ -1,0 +1,108 @@
+#+title: 4.1 Receiver: the bitmap in the ACK
+#+startup: showall
+
+Since chapter 3.1 your receiver keeps packets that arrive above a hole, but its ACKs only report where the first hole is. This group adds the bitmap, a few bytes after the ACK's body that list exactly which packets above cum have arrived. With it, the sender can resend only what is missing (chapter 4.2). All cases test the receiver (=[testee: recv]=).
+
+| Case  | Title                                                    |
+|-------+----------------------------------------------------------|
+| 4.1.1 | a packet above a gap gives the ACK a one-byte bitmap     |
+| 4.1.2 | the first seq after cum is the high bit of the first byte |
+| 4.1.3 | the bitmap matches what arrived, bit for bit             |
+| 4.1.4 | when cum moves, the bitmap moves with it                 |
+| 4.1.5 | with nothing above cum there is no bitmap                |
+| 4.1.6 | a packet far above the gap gets a long bitmap            |
+
+* What changes in the protocol, and why
+
+An ACK with cum=5 says nothing about seq 6 and beyond. The timer in chapter 3.3 guessed "all of them are missing" and resent sixteen packets to repair one. TCP solved this with selective acknowledgments ([[https://www.rfc-editor.org/rfc/rfc2018.html#section-1][RFC 2018]]); farpipe uses a bitmap.
+
+The bitmap follows the 20-byte body, and =nbits= gives its length in bits ([[file:../../SPEC.org::*3.2 ACK][SPEC 3.2]]). Bit =i= stands for seq =cum + 1 + i=; a set bit means that packet has arrived. There is no bit for cum, which is missing by definition. Bits count from the most significant bit of the first byte: bit 0 is =0x80= of byte 0, bit 8 is =0x80= of byte 1.
+
+nbits is a multiple of 8, so the ACK grows by nbits / 8 bytes. The bitmap reaches up to the highest seq held, and at most 8192 bits. With nothing held above cum, nbits is 0 and the ACK is 36 bytes ([[file:../../SPEC.org::*6.3 What the ACK says][SPEC 6.3]]).
+
+Case 4.1.3: cum is 1, and the receiver holds seq 2, 3, 5, 9, 10 and 17:
+
+#+begin_example
+ bit      0  1  2  3  4  5  6  7     8  9 10 11 12 13 14 15
+ seq      2  3  4  5  6  7  8  9    10 11 12 13 14 15 16 17
+ held?    1  1  0  1  0  0  0  1     1  0  0  0  0  0  0  1
+ byte     1101 0001 = d1             1000 0001 = 81
+
+ nbits = 16, the ACK is 36 + 2 = 38 bytes
+#+end_example
+
+The bitmap always counts from the current cum. In case 4.1.4 seq 1 arrives, cum jumps to 4, and every bit moves: seq 5 is now bit 0, and the bitmap becomes =8c 08=.
+
+A receiver from stage 3 stops at the first case:
+
+#+begin_example
+4.1.1  FAIL  a packet above a gap gives the ACK a one-byte bitmap  [testee: recv]
+  the ACK has nbits=0, but packets above cum=1 have arrived
+  Your program should have: answered seq 2, which arrived above cum=1, with a 37-byte ACK that says
+                            nbits=8.
+  next: after the 20-byte body, an ACK carries a bitmap of the packets held above cum: bit i stands
+        for seq cum+1+i, nbits is the bitmap's length in bits, rounded up to a multiple of 8, and
+        the ACK grows by nbits/8 bytes (spec 3.2)
+  ...
+  |      9.6 ms  you sent      ACK       conn_id=5eed1234 cum=1 limit=1025 ack_txn=0 ack_delay=2000us nbits=0
+  |      9.6 ms  you received  DATA      conn_id=5eed1234 seq=2 txn=1 +1 bytes
+  |      9.6 ms  you sent      ACK       conn_id=5eed1234 cum=1 limit=1025 ack_txn=1 ack_delay=1us nbits=0
+#+end_example
+
+The log prints the bitmap's bytes in hex, without spaces.
+
+* What your program has to do now
+
+Every ACK describes what the receiver holds at the moment it is built, after the triggering packet has been handled.
+
+With nothing held above cum, the ACK is unchanged. Otherwise nbits is the number of bits needed to reach the highest held seq from cum + 1, rounded up to a multiple of 8, never past 8192. The bitmap is nbits / 8 bytes, zero except for one set bit per held packet, at position seq - cum - 1. The ACK leaves as one datagram of 36 + nbits / 8 bytes.
+
+Numbers to check against: cum 1 with seq 2 held gives nbits 8 and bitmap =80=. cum 1 with seq 17 the highest gives nbits 16. cum 1 with seq 1000 held needs 999 bits, rounded to 1000; the bitmap is 125 bytes with only bit 998 set, =02= in the last byte.
+
+* Where it lands in your code
+
+The code that builds the ACK gets a tail: nbits is computed, the bitmap is appended, and the length passed to the send call is computed too. The ACK can now be up to 36 + 1024 bytes long.
+
+The facts come from what your receiver holds since chapter 3.1: which seqs above cum have arrived, and which is the highest. How it finds them is up to you.
+
+* The first step
+
+Case 4.1.1 only checks the size: with something held above cum, the ACK must say nbits=8 and carry one bitmap byte, 37 bytes in all. Which bit is set is the next case.
+
+* C you'll need
+
+*Single bits in an array of bytes.* Bit =i=, counted from the most significant bit, lives in byte =i / 8= under the mask =0x80 >> (i % 8)=. Set with =|==, test with =&=, start from all zeros. See [[file:../c-notes.org::#bit-arrays][C notes: bits in an array of bytes]].
+
+#+begin_src c
+/* a cinema row, seat 0 is the high bit of the first byte */
+uint8_t taken[8];
+memset(taken, 0, sizeof taken);
+unsigned seat = 10;
+taken[seat / 8] |= (uint8_t)(0x80 >> (seat % 8));   /* byte 1, mask 0x20 */
+#+end_src
+
+The usual trap is the direction: =1 << (i % 8)= produces =01= where =80= is expected.
+
+*Rounding up.* =n= bits are =(n + 7) / 8= bytes; integer division rounds down, the =+ 7= makes it round up.
+
+*The 16-bit field.* nbits goes out with =htons=; 8 without it arrives as 2048. See [[file:../c-notes.org::#byte-order][C notes: numbers in network byte order]].
+
+Free reading: [[https://www.rfc-editor.org/rfc/rfc2018.html#section-1][RFC 2018, section 1]] and [[https://beej.us/guide/bgnet/html/#serialization][Beej's Guide 7.5: Serialization]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =the ACK has nbits=1, expected 8= | nbits is written as bytes, not bits. | Where nbits is computed. |
+| =the ACK is 36 bytes long, expected 37 for nbits=8= | The send length is still 36. | The length passed to the send call. |
+| =the bitmap is 01, expected 80= | Bits are counted from the least significant bit. | The mask that sets a bit. |
+| =the bitmap is 40, expected 80= | Bit 0 is taken to stand for cum instead of cum + 1. | The bit position computed from a seq. |
+| =the bitmap is 1181, expected 8c08= | The bitmap is counted from an older cum. | The order: move cum first, then build the bitmap. |
+| =testee 'recv' was killed by SIGSEGV= | Up to 1024 bitmap bytes are written past a 36-byte buffer. | The size of the buffer the ACK is built in. |
+
+* Questions for when the group is green
+
+- Why is there no bit for cum itself?
+- Why does losing one ACK's bitmap do no harm, as long as later ACKs get through?
+- A receiver holds seq 2 and seq 5000 above cum=1. How long is the ACK? Is that a good trade compared with TCP's list of blocks?
+- Why must the bitmap stop at 8192 bits, and what does the sender lose beyond that?

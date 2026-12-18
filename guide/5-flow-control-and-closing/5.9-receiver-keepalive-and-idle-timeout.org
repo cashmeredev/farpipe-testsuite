@@ -1,0 +1,101 @@
+#+title: 5.9 Receiver: keepalive and idle timeout
+#+startup: showall
+
+Until now, a receiver whose sender disappeared would wait forever. This group gives the connection a pulse: a side that has had nothing to send for a second sends an ACK anyway, and a side that has heard nothing from its peer for 15 seconds gives up with an error. Two of the three cases are slow, because silence takes time to measure. All cases test the receiver (=[testee: recv]=).
+
+| Case  | Title                                                    |
+|-------+----------------------------------------------------------|
+| 5.9.1 | a side with nothing to send still sends an ACK every second |
+| 5.9.2 | a receiver that hears nothing gives up after 15 s (slow)  |
+| 5.9.3 | keepalives from the peer keep the connection open (slow)  |
+
+* What changes in the protocol, and why
+
+UDP has no connection that could break. If the peer crashes or the path disappears, no packet says so; nothing arrives any more. But a healthy connection with nothing to send looks the same. To tell them apart, each side makes sure something arrives regularly while it is alive.
+
+That is the keepalive ([[file:../../SPEC.org::*10. Keepalive and idle timeout][SPEC 10]]): a side that hasn't sent anything for 1 second sends an ACK. An ACK is always safe: it repeats what was already said. Before any DATA has arrived it says cum 0, txn 0, ack_delay 0, no bitmap ([[file:../../SPEC.org::*6.3 What the ACK says][SPEC 6.3]]). The second counts from the last packet sent, of any kind, so a busy side adds no keepalives.
+
+The other half is the idle timeout: a side that hasn't received a valid packet for its connection within 15 seconds treats it as dead. "Valid" matters: what [[file:../../SPEC.org::*2.1 Packets to ignore][SPEC 2.1]] says to ignore doesn't count, but every packet that passes those checks does, an ACK as much as DATA.
+
+That ending is an error, not a normal end of stream: the exit status is not 0, and a message on stderr says why.
+
+#+begin_example
+  your receiver                               the suite
+  SYNACK                      ------------>
+          ... nothing to send, nothing arrives ...
+  1 s:  ACK cum=0 txn=0 nbits=0  --------->
+  2 s:  ACK cum=0 ...            --------->
+  15 s since the last packet received:
+  "connection timed out" on stderr, exit 1
+#+end_example
+
+A receiver that waits for packets without a timeout says nothing at all:
+
+#+begin_example
+5.9.1  FAIL  a side with nothing to send still sends an ACK every second  [testee: recv]
+  the testee was silent for 3.5 s, a keepalive is due after 1 s
+  Your program should have: sent a packet at least every 1.6 s, including at least two ACKs with cum
+                            0 and no bitmap, during 3.5 s without data.
+  next: a side that hasn't sent anything for 1 s sends an ACK, even with no data to acknowledge:
+        before any DATA has arrived that ACK says cum 0, txn 0, and has no bitmap. Wait for packets
+        with a timeout, so the program wakes up in time to send it (spec 10)
+  ...
+  |      7.1 ms  you received  SYN       conn_id=5eed1234
+  |      7.4 ms  you sent      SYNACK    conn_id=5eed1234
+#+end_example
+
+* What your program has to do now
+
+When a full second has passed since your receiver last sent anything, it sends an ACK describing the incoming stream as it stands. Case 5.9.1 sends no data for 3.5 seconds and checks that your receiver is never silent for more than 1.6 seconds and that at least two of its packets are such ACKs. One per second is the rule; a stage-3 case checks that an idle receiver isn't chatty.
+
+When 15 seconds have passed since your receiver last received a valid packet of its connection, it writes a short message to stderr and exits with a nonzero status. Case 5.9.2 goes silent after the handshake and accepts an exit 12 to 19 seconds later. Case 5.9.3 sends only an ACK every second for 18 seconds; your receiver must still be running, and a stream sent afterwards must arrive as usual.
+
+Both slow cases run after every fast case of the stage in =fpt next=; =--skip-slow= on =fpt run= leaves them out.
+
+* Where it lands in your code
+
+Both rules live where your receiver waits for the next packet. That wait now always has a deadline: the next keepalive, one second after the last send, or the idle timeout, 15 seconds after the last valid packet, whichever is earlier.
+
+Every packet your receiver sends, from wherever it is sent, moves the keepalive deadline. Only a datagram that has passed the checks for invalid packets moves the idle deadline, so junk can't keep a dead connection alive.
+
+Giving up is a new way to finish, next to the normal end; only the normal end returns 0.
+
+* The first step
+
+Case 5.9.1 needs the keepalive: wait with a timeout that ends one second after your receiver last sent something, and when it ends, send an ACK.
+
+* C you'll need
+
+*The earliest of several deadlines.* Take the earliest deadline that applies and pass the time left to =poll=. When it returns 0, check each deadline; when it returns 1, handle the packet. See [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]], including =EINTR= and negative time left.
+
+#+begin_src c
+/* a reminder app: wake for whichever comes first, the tea or the meeting */
+int64_t next = tea_at < meeting_at ? tea_at : meeting_at;
+int64_t left = next - now_ms();
+if (left < 0) left = 0;
+int ready = poll(&p, 1, (int)left);
+#+end_src
+
+*An error exit.* Write the reason with =fprintf(stderr, ...)= and return nonzero from =main=; stdout carries only the stream. See [[file:../c-notes.org::#exit-status][C notes: exit status]].
+
+Free reading: [[https://beej.us/guide/bgnet/html/#poll][Beej's Guide 7.2: poll(), synchronous I/O multiplexing]], [[https://beej.us/guide/bgnet/html/#pollman][Beej's Guide 9.17: poll()]], and [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.4][RFC 9293 3.8.4: TCP Keep-Alives]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =the testee was silent for 3.5 s, a keepalive is due after 1 s= | The wait for packets has no timeout. | The wait for the next packet. |
+| =1 keepalive ACK arrived in 3.5 s, expected at least 2= | Sending the keepalive doesn't count as a send, so it isn't repeated. | What moves the keepalive deadline. |
+| =the testee is still running after 19 s of silence= | No idle timeout, or one restarted by the receiver's own keepalives. | What moves the idle deadline. |
+| =the testee exited with status 0 after 15.0 s, expected a nonzero exit status= | The timeout ends like a normal end. | How your receiver finishes. |
+| =the testee gave up after 5.0 s, expected about 15 s= | The idle timeout is too short, often a unit mixup. | The idle deadline. |
+| =the testee exited with status 1 although it got an ACK every second= | Only DATA packets restart the idle timeout. | What moves the idle deadline. |
+
+Messages with numbers are shown as a typical run prints them.
+
+* Questions for when the group is green
+
+- Why does the keepalive count from the last packet sent and the idle timeout from the last received?
+- What would go wrong with an idle timeout of 2 seconds?
+- Why must junk not restart the idle timeout?
+- TCP's keepalive is optional and starts after two hours by default. What is different for farpipe?

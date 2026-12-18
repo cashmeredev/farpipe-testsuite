@@ -1,0 +1,119 @@
+#+title: 8.5 Sender: black holes
+#+startup: showall
+
+A path can get smaller while a connection is running. The size your sender confirmed in chapter 8.3 is then suddenly wrong, and large packets vanish without a word. This group teaches your sender to notice and to fall back to the size that fits everywhere. All cases test the sender (=[testee: send]=).
+
+|  Case | Title                                                                  |
+|-------+------------------------------------------------------------------------|
+| 8.5.1 | when large packets stop getting through, the sender falls back to 1200 |
+| 8.5.2 | after falling back, the sender stops probing                           |
+
+* What changes in the protocol, and why
+
+Routes change: a link fails and traffic takes another way, or a tunnel adds its headers to every packet. If the new path has a smaller MTU, a router drops your large packets, and the ICMP message that should say so may be filtered. Small packets and ACKs still get through; large packets disappear. Such a path is called a black hole.
+
+Seen from the sender, a black hole is a wall of losses. No ACK covers anything new, so the retransmission timeout of stage 4 fires again and again, doubling each time ([[file:../../SPEC.org::*7.3 Loss detected by timeout][SPEC 7.3]]): 200, 400, 800 ms. Ordinary loss rarely does that. So the protocol takes three timeouts in a row, while DATA packets are larger than 1200 bytes, as the sign of a black hole ([[file:../../SPEC.org::*11. Path MTU probing][SPEC 11]]).
+
+The answer has three parts. New packets are cut at 1200 bytes again. Probing stops for the rest of the connection: this path dropped large packets silently, so a PROBE_ACK from it is no longer good evidence. And the side allows fragmentation again, so the large packets already cut can still get through in pieces; a packet keeps its payload once it is cut.
+
+The suite can't fragment on loopback, so it imitates the story. From the first DATA packet above 1200 bytes, every such packet vanishes for 2 s; afterwards large packets get through again, standing in for fragmentation. In 8.5.1 large PROBEs go unanswered during the hole. In 8.5.2 the suite answers every PROBE, to find out whether your sender still probes.
+
+#+begin_example
+ time      your sender                              the path
+    0 ms   PROBE 1456                ------------>
+                                     <------------  PROBE_ACK 1456
+           DATA seq=54.. at 1456     ---- x         (the hole opens)
+  200 ms   timeout 1, resend         ---- x
+  600 ms   timeout 2 (400 ms later)  ---- x
+ 1400 ms   timeout 3 (800 ms later)  ---- x
+           three in a row with packets above 1200:
+           new packets 1200 bytes, no more PROBEs
+ 3000 ms   timeout 4, resend         ------------>  (the hole closes)
+#+end_example
+
+Seq 54 in a correct run of case 8.5.1, then the point where packets cut after the fallback go out:
+
+#+begin_example
+    10.4 ms  you sent      DATA      conn_id=902a732d seq=54 txn=54 +1456 bytes
+    10.4 ms                (the path stops carrying DATA packets above 1200 bytes)
+   210.9 ms  you sent      DATA      conn_id=902a732d seq=54 txn=70 +1456 bytes
+   611.5 ms  you sent      DATA      conn_id=902a732d seq=54 txn=86 +1456 bytes
+  1412.3 ms  you sent      DATA      conn_id=902a732d seq=54 txn=102 +1456 bytes
+  3013.0 ms                (large packets get through again)
+     ...
+  3049.5 ms  you sent      DATA      conn_id=902a732d seq=1077 txn=1141 +1456 bytes
+  3049.5 ms  you sent      DATA      conn_id=902a732d seq=1078 txn=1142 +1200 bytes
+#+end_example
+
+A sender that never falls back stops here:
+
+#+begin_example
+8.5.1  FAIL  when large packets stop getting through, the sender falls back to 1200  [testee: send]
+  at the end of the stream packets still carry 1456 bytes, although large packets had been vanishing
+    for 2 s
+  Your program should have: cut new packets to 1200 bytes after large packets had been vanishing for
+                            a while.
+  next: when three retransmission timeouts occur in a row while DATA packets are larger than 1200
+        bytes, fall back to 1200: cut new packets to 1200 bytes from then on (spec 11)
+  ...
+  |   3079.9 ms  you sent      DATA      conn_id=a12b31db seq=2474 txn=2490 +1456 bytes
+  |   3080.0 ms  you received  ACK       conn_id=a12b31db cum=2475 limit=3499 ack_txn=2490 ack_delay=2us nbits=0
+  |   3080.0 ms  you sent      DATA      conn_id=a12b31db seq=2475 txn=2491 +1456 bytes
+#+end_example
+
+* What your program has to do now
+
+When the third retransmission timeout in a row, with no ACK acknowledging anything new in between, occurs while the payload size is above 1200, your sender falls back:
+
+- new packets are cut at 1200 bytes from then on;
+- no more PROBEs on this connection, whatever happens later;
+- the socket allows fragmentation again.
+
+Packets cut before the fallback keep their size and bytes and are resent as they are until an ACK covers them.
+
+An ACK that acknowledges something new ends the run of timeouts, the same moment that resets the doubled timeout. A sender already at 1200 bytes never falls back: three timeouts in a row are then bad luck or a dead peer.
+
+The stream has to arrive complete in both cases, within 15 s. A sender that gives up after a fixed number of timeouts fails here.
+
+* Where it lands in your code
+
+The decision belongs where your sender handles a retransmission timeout, the place from stage 4 that declares packets lost and doubles the timeout. Three in a row means the timeout has doubled three times since the last ACK with news.
+
+The fallback reaches three things from this stage: the payload size from chapter 8.4, the search from chapters 8.2 and 8.3, which must not send a PROBE again, and the socket option from chapter 8.4.
+
+* The first step
+
+Case 8.5.1 only checks that new packets are cut at 1200 bytes after the hole opened. Stopping the search is case 8.5.2.
+
+* C you'll need
+
+*Counting events in a row.* A count of things in a row changes in two places: the event increments it, and the opposite event sets it back to 0. Forgetting the second turns "three in a row" into "three ever".
+
+#+begin_src c
+/* a door lock: three wrong codes in a row lock it; a right code resets the count */
+if (code_ok)
+  wrong_in_a_row = 0;
+else if (++wrong_in_a_row >= 3)
+  locked = true;
+#+end_src
+
+*Allowing fragmentation again.* =IP_MTU_DISCOVER= with =IP_PMTUDISC_DONT= clears the "don't fragment" bit for the packets that follow. See [[https://man7.org/linux/man-pages/man7/ip.7.html][ip(7)]] and [[https://beej.us/guide/bgnet/html/#setsockoptman][Beej's Guide 9.20: setsockopt(), getsockopt()]].
+
+[[https://www.rfc-editor.org/rfc/rfc8899.html#section-4.3][RFC 8899, section 4.3]] describes black hole detection in a real protocol; farpipe's rule is a simple form of it.
+
+* Why it breaks
+
+| What the suite says                                                                                                     | Usual cause                                                                                 | Where to look                                   |
+|-------------------------------------------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------+-------------------------------------------------|
+| =at the end of the stream packets still carry 1456 bytes, although large packets had been vanishing for 2 s= (in 8.5.1) | No fallback, or the count of timeouts in a row is reset too early.                          | The code that handles a retransmission timeout. |
+| =at the end of the stream packets still carry 1456 bytes, although large packets had been vanishing for 2 s= (in 8.5.2) | The sender fell back but kept probing, got 1456 confirmed again, and grew its packets back. | What the fallback does to the search.           |
+| =1 PROBE arrived after the fallback, expected probing to stop=                                                          | The fallback restarts the search, or a PROBE's deadline still fires after it.               | What the fallback does to the search.           |
+| =seq=54 was resent with a different payload (1456 bytes the first time, 1200 bytes in txn=118)=                         | The fallback cuts packets already in flight a second time.                                  | The fallback; the resend.                       |
+| =testee 'send' exited with status 1=                                                                                    | The sender gives up after a fixed number of timeouts.                                       | Any limit on resends.                           |
+
+* Questions for when the group is green
+
+- What tells a black hole apart from ordinary loss, and when could ordinary loss look the same?
+- The protocol doesn't cut packets in flight again. What does it rely on instead, and where would that stop working (think of IPv6, where routers never fragment)?
+- Why stop probing for good after a fallback, rather than searching again right away?
+- A fallback takes three timeouts: 200 + 400 + 800 ms. What does that cost, and would a faster rule have drawbacks?

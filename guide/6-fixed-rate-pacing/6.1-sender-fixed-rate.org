@@ -1,0 +1,111 @@
+#+title: 6.1 Sender: holding a fixed rate
+#+startup: showall
+
+Until now your sender has sent as fast as the receiver's limit allowed. In this group it learns to hold a rate. The suite starts it with a rate in bits per second and measures how evenly and how fast the packets arrive. All cases test the sender in its fixed-rate mode (=[testee: send_fixed]=).
+
+|  Case | Title                                               |
+|-------+-----------------------------------------------------|
+| 6.1.1 | with a rate given, the stream still arrives         |
+| 6.1.2 | at 2 Mbit/s, it isn't faster than 2 Mbit/s          |
+| 6.1.3 | no stretch of 50 ms holds more than the rate allows |
+| 6.1.4 | 2 Mbit/s means 2 Mbit/s                             |
+| 6.1.5 | 8 Mbit/s means 8 Mbit/s                             |
+
+* What changes in the protocol, and why
+
+Nothing changes in the packets. The only new thing is /when/ your sender sends each DATA packet. [[file:../../SPEC.org::*12. Sending rate][SPEC 12]] says that how fast a side sends is up to that side.
+
+It still matters. On a real path there is a link slower than the sender's own network card, with a router queue in front of it. A burst that arrives faster than that link drains fills the queue, and what doesn't fit is dropped. The same packets, spread out evenly at a rate the link can carry, pass without loss. This is called pacing. This stage paces at a given rate; stage 7 makes the sender find the rate by itself.
+
+The rate counts every byte of every DATA packet, the 16-byte header included, and a retransmission counts like any other packet. A full packet is 1216 bytes, or 9728 bits: one every 4.864 ms at 2 Mbit/s, one every 1.216 ms at 8 Mbit/s. The sender never sends more at once than the rate allows in 1 ms, with a minimum of two packets.
+
+#+begin_example
+ unpaced:   ||||||||||||||||||||||||||||||
+
+ paced at 2 Mbit/s: one 1216-byte packet every 4.864 ms
+            |    |    |    |    |    |    |
+            0    4.9  9.7  14.6 19.5 ...
+#+end_example
+
+A correct transfer from case 6.1.4, with DATA packets about 4.9 ms apart:
+
+#+begin_example
+     4.9 ms  you sent      DATA      conn_id=e36af2bb seq=2 txn=2 +1200 bytes
+    10.2 ms  you sent      DATA      conn_id=e36af2bb seq=3 txn=3 +1200 bytes
+    15.4 ms  you sent      DATA      conn_id=e36af2bb seq=4 txn=4 +1200 bytes
+...
+  2022.3 ms  you sent      DATA      conn_id=e36af2bb seq=417 txn=417 flags=FIN
+  2022.8 ms                (measured 2.00 Mbit/s over 418 DATA packets)
+#+end_example
+
+The suite starts your sender with the =send_fixed= line of your config, which passes the rate as ={rate}=. A sender from stage 5 that doesn't expect it stops here:
+
+#+begin_example
+6.1.1  FAIL  with a rate given, the stream still arrives  [testee: send_fixed]
+  the sender exited with status 2 before it sent a SYN, started as: ./build/fp_send --rate 2000000
+    127.0.0.1 46658
+  Your program should have: accepted the rate on its command line and sent a SYN within 1 s.
+  next: the program is started with a rate in bits per second, as the send_fixed line of your config
+        says; it reads the rate, then connects and sends exactly as before (spec 12)
+  ...
+  |      0.1 ms                (starting testee: ./build/fp_send --rate 2000000 127.0.0.1 46658)
+#+end_example
+
+* What your program has to do now
+
+Your sender accepts a rate on its command line, in bits per second, as your config's =send_fixed= line gives it. Without one, it behaves as before. With one, it sends its stream as before but spaces its DATA packets out in time.
+
+Each DATA packet has a moment at which it is due. The first is due right away. Each later one is due one packet-time after the one before: the size of the packet before it, header included, times 8, divided by the rate. A packet goes out once its moment has come, not earlier. When the sender is late, it catches up by sending the packets already due, up to the allowed burst. The next moment follows from the previous moment, not from when the sender actually sent; that keeps the average right.
+
+The limit still applies on top of the rate, and the sender still exits with status 0 once the FIN is covered.
+
+* Where it lands in your code
+
+The rate arrives through the code that reads the command line, and it has to reach the part that decides when to send.
+
+The decision whether a new DATA packet may go out gets one more condition: its moment has come. The place where your sender waits with a timeout gets one more deadline: the moment the next packet is due. With nothing else happening, the sender wakes because a packet is due, sends it, and works out the next moment. This only applies while the limit allows something to be sent.
+
+* The first step
+
+Run =fpt next 6=. Case 6.1.1 only needs your sender to accept the rate argument and otherwise work as in stage 5. The pacing itself is the next case.
+
+* C you'll need
+
+*Reading a number from the command line.* =atoi= can't report an error. =strtoull= tells you where the number ended and sets =errno= to =ERANGE= when the value doesn't fit. A rate of a few Gbit/s doesn't fit in a 32-bit =int=:
+
+#+begin_src c
+/* a scale's maximum load in grams, given as argv[1] */
+char *end;
+errno = 0;
+unsigned long long grams = strtoull(argv[1], &end, 10);
+if (errno != 0 || end == argv[1] || *end != '\0' || grams == 0) {
+  fprintf(stderr, "bad load: %s\n", argv[1]);
+  return 2;
+}
+#+end_src
+
+Free reading: [[https://man7.org/linux/man-pages/man3/strtoul.3.html][strtoul(3)]].
+
+*Time finer than a millisecond.* At 8 Mbit/s a packet is due every 1.216 ms. Whole milliseconds can't represent that, and the rounding error adds up over thousands of packets. Keep moments in microseconds in a signed 64-bit integer from =clock_gettime(CLOCK_MONOTONIC, ...)=. See [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]].
+
+*Integer arithmetic in the right order.* A packet-time in microseconds is bytes times 8 times 1,000,000 divided by the rate. Multiply first, divide last, in 64 bits: =8 * 1000000 / rate= is 4 at 2 Mbit/s and loses almost everything, and the product for 1216 bytes overflows 32 bits.
+
+*Waking up on time.* =poll= takes whole milliseconds and may sleep a little longer than asked. That is fine as long as moments come from the previous moment: the sender finds itself late, sends what is due, and the average stays right. =ppoll= takes nanoseconds. Free reading: [[https://beej.us/guide/bgnet/html/#blocking][Beej's Guide 7.1: Blocking]], [[https://beej.us/guide/bgnet/html/#poll][Beej's Guide 7.2: poll(), synchronous I/O multiplexing]], [[https://beej.us/guide/bgnet/html/#pollman][Beej's Guide 9.17: poll()]], [[https://man7.org/linux/man-pages/man2/poll.2.html][poll(2)]], [[https://man7.org/linux/man-pages/man2/clock_gettime.2.html][clock_gettime(2)]].
+
+* Why it breaks
+
+| What the suite says                                                                                                | Usual cause                                                                    | Where to look                                        |
+|--------------------------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------+------------------------------------------------------|
+| =the sender exited with status 2 before it sent a SYN, started as: ./build/fp_send --rate 2000000 127.0.0.1 46658= | Host and port are read from fixed argument positions.                          | The code that reads the command line.                |
+| =the stream isn't complete (the testee has sent nothing for 5 s): ...=                                             | The sender never wakes up for a packet's moment.                               | The wait and the deadlines passed to it.             |
+| =the testee sent at 384.11 Mbit/s, expected 2 Mbit/s (accepted: 1.8 to 2.2)=                                       | The rate is read but never used.                                               | The decision whether a new packet may go out.        |
+| =the testee sent at 2.40 Mbit/s, expected 2 Mbit/s (accepted: 1.8 to 2.2)=                                         | The packet-time is rounded to whole milliseconds, or the header isn't counted. | The unit of your times; the packet-time computation. |
+| =25536 bytes arrived within 50 ms, at 2 Mbit/s that should be about 12,500=                                        | Packets leave in clumps: several at once, then a long wait.                    | How many packets one wakeup may send.                |
+| =the testee sent at 2.00 Mbit/s, expected 8 Mbit/s (accepted: 7.2 to 8.8)=                                         | A rate is built in instead of taken from the command line.                     | Where the rate from the command line goes.           |
+
+* Questions for when the group is green
+
+- Why does the rate count the header bytes? What would a link in the middle of the path count?
+- What would happen to the average if each moment were computed from the time of the actual send? And after a long delay, if nothing capped the catching up?
+- Why does the spec allow a small burst at all?
+- On what kind of path is two seconds for 500 kB still the faster way to get the data across?

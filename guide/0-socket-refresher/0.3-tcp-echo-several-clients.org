@@ -1,0 +1,97 @@
+#+title: 0.3 TCP echo server: several clients at once
+#+startup: showall
+
+This group takes the TCP echo server from [[file:0.1-tcp-echo-one-client.org][chapter 0.1]] one step further: it serves several clients connected at the same time. All cases test the TCP echo server (=[testee: tcp_echo]=) and cite no spec section.
+
+The group is optional. =fpt next 0= leaves it out and says so in one line, and stages 1 to 8 don't depend on it: a farpipe program talks to one peer over one UDP socket. The idea behind it, waiting on several sockets at once, comes back in stage 9, so it is a good warm-up. To run it, name it: =fpt next 0.3=.
+
+| Case  | Title                                                      |
+|-------+------------------------------------------------------------|
+| 0.3.1 | a second client is served while the first one sits idle    |
+| 0.3.2 | the idle client is served afterward, and both stay served  |
+| 0.3.3 | a client leaving doesn't disturb the others                |
+| 0.3.4 | five clients at once, each gets its own echo               |
+
+* What changes in the protocol, and why
+
+Nothing changes on the wire. What changes is the order of events: a client connects and says nothing, and while it sits there a second client connects and sends. The second client has to get its echo within a second (0.3.1).
+
+A server that serves one client until it leaves can't do that. It is inside =recv= on the first client's socket, and =recv= on a socket without data /blocks/: the program does nothing else until data arrives on that one socket. The second client's connection and bytes wait in the kernel, and your program never gets to them.
+
+There are two common ways out.
+
+The first is I/O multiplexing: never call a function that might block unless you know it won't. =poll= takes a list of sockets, waits until at least one is ready, and tells you which. A listening socket is readable when a client is waiting to be accepted; a client's socket is readable when data has arrived or the client has closed its side. The server waits on the listening socket and every connected client at once, handles whatever is ready, and waits again. The later stages of farpipe work this way too.
+
+The second is a process per client. After =accept=, the server calls =fork=; the child serves that one client as in 0.1 and exits, and the parent goes back to =accept=. Shorter to write, but each client costs a process, and the parent has to collect finished children.
+
+The remaining cases check the usual weak spots: the first client must still be served after the second (0.3.2), a client that leaves must be dropped without disturbing the others, and its descriptor number may be handed to the next client (0.3.3), and nothing may assume there are only two clients (0.3.4).
+
+#+begin_example
+ the suite                                 your server
+ client A connects                         wait on: listener
+                                           listener ready  -> accept A
+ client B connects, sends "from B"         listener ready  -> accept B
+                                           wait on: listener, A, B
+                                           B ready         -> recv "from B", echo to B
+ client A sends "from A"                   A ready         -> recv "from A", echo to A
+ client A closes                           A ready         -> recv returns 0: close A, drop it
+                                           wait on: listener, B
+#+end_example
+
+What =fpt next 0.3= prints for a server that passes every case of 0.1:
+
+#+begin_example
+0.3.1  FAIL  a second client is served while the first one sits idle  [testee: tcp_echo]
+  nothing came back, expected 6 bytes (echo for the second client (while the first one sits idle))
+  Your program should have: echoed the second client's 6 bytes within 1 s, while the first client
+                            was connected and silent.
+  next: don't wait on one client while another has data: watch the listening socket and every
+        connected client at the same time, for example with poll(), and read only from a socket that
+        has data; serving each client in its own process works too
+  ...
+  |     10.7 ms                (the suite connected over TCP from port 48616)
+  |    111.1 ms                (the suite connected over TCP from port 48628)
+  |   1114.6 ms  you received  6 of 6 bytes
+  |   1114.7 ms  you sent      0 bytes
+#+end_example
+
+* What your program has to do now
+
+Everything from group 0.1 still holds: each client gets back exactly its own bytes, end of stream and errors end only that client's connection, and a departed client's socket is closed.
+
+In addition, your server never waits on one client while another has something for it. A client that connects is accepted promptly; a client that sends gets its echo promptly, whatever the others are doing. A client that leaves is forgotten completely, and nothing that belonged to it is used again. Any number of clients up to the descriptor limit can be connected at once, and each echo goes back on the connection its bytes came from.
+
+* Where it lands in your code
+
+With =poll=, the one place where your server waits now watches the listening socket and all clients. A ready listening socket means a new client to accept and to watch from then on; a ready client means one read and its echo, or closing and forgetting that client. Sending all bytes back stays as it was. Forgetting a client while you are going through the clients is where this design usually goes wrong; decide beforehand how your server does it.
+
+With a process per client, serving one client moves into the child after =fork=; the parent only accepts, closes its own copy of the client's socket, and collects finished children.
+
+* The first step
+
+Case 0.3.1 needs only this: while one client sits connected and silent, a second client's bytes come back within a second.
+
+* C you'll need
+
+*poll.* =poll= takes an array of =struct pollfd=, each with a descriptor and the events you want (=POLLIN= for "readable"), the number of entries, and a timeout in milliseconds; -1 waits as long as it takes. On return, each entry's =revents= says what happened. =POLLHUP= and =POLLERR= can be reported even if you didn't ask; for a client, all three mean "call =recv= and look at what it returns". An entry with a negative descriptor is skipped. See [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]], [[https://beej.us/guide/bgnet/html/#blocking][Beej's Guide 7.1: Blocking]], [[https://beej.us/guide/bgnet/html/#poll][Beej's Guide 7.2: poll(), synchronous I/O multiplexing]] (a complete multi-client server), and [[https://beej.us/guide/bgnet/html/#pollman][Beej's Guide 9.17: poll()]].
+
+*Descriptor numbers are reused.* After =close=, the kernel hands out the same number to the next socket, often right away. Anything still kept under the old number then refers to the new client. Close and forget a client in the same step.
+
+*fork.* =fork= returns 0 in the child and the child's process ID in the parent. The child closes the listening socket, serves its client, and calls =exit=; the parent closes the client's socket. A finished child stays a "zombie" until collected with =waitpid=, or until you ignore =SIGCHLD=. [[https://beej.us/guide/bgnet/html/#a-simple-stream-server][Beej's Guide 6.1: A Simple Stream Server]] does exactly this; see also [[https://man7.org/linux/man-pages/man2/fork.2.html][fork(2)]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =nothing came back, expected 6 bytes (echo for the second client (while the first one sits idle))= | The server blocks in =recv= on the first client and never reaches the second. | Where your server waits. |
+| =nothing came back, expected 6 bytes (echo for the first client)= | Accepting the second client replaced the first one. | Where a new client is taken on. |
+| =the server went down after a client left: it exited with status 1= | A failed or empty read from one client ends the whole program. | What happens when a client leaves. |
+| =nothing came back, expected 11 bytes (echo for client B after C connected)= | A departed client is still watched, or its old number now points at the new client. | Where a departed client is closed and forgotten. |
+| =nothing came back, expected 8 bytes (echo for client 5)= | Room for clients is fixed and small, or new clients stop being accepted. | How many clients your server can hold. |
+
+* Questions for when the group is green
+
+- A client keeps sending and never reads its echo. What happens to your server's =send=, and to all the other clients?
+- When =poll= reports the listening socket as readable, could =accept= still block?
+- What does each design cost per client, and which one makes sharing data between clients easy?
+- Stage 9 asks one program to serve two farpipe connections. What would carry over, and what would a timer add?

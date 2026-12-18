@@ -1,0 +1,86 @@
+#+title: 5.8 Receiver: stray and malformed packets
+#+startup: showall
+
+[[file:5.7-sender-bogus-acks.org][Chapter 5.7]] taught your sender to ignore ACKs that can't be right. This group does the same for your receiver, from two sides. A SYN in the middle of a connection is legitimate and gets an answer, without disturbing anything. Junk gets no answer and must not disturb anything either. All cases test the receiver (=[testee: recv]=).
+
+| Case  | Title                                                                |
+|-------+----------------------------------------------------------------------|
+| 5.8.1 | a SYN in the middle of a connection gets a SYNACK and changes nothing |
+| 5.8.2 | 300 junk datagrams don't disturb a receiver                          |
+
+* What changes in the protocol, and why
+
+The client resends its SYN until it hears from the server ([[file:../../SPEC.org::*4.2 The client waits for an answer][SPEC 4.2]]). If the SYNACK is lost, another SYN can reach a server that has long finished the handshake. [[file:../../SPEC.org::*4.3 A lost SYNACK][SPEC 4.3]] settles it: a server that receives its connection's SYN again, at any point, replies with another SYNACK, and nothing else changes. The stream, the window and stdout stay as they are.
+
+"Its connection's SYN" means from the peer's address with the connection's conn_id. Any other SYN is ignored ([[file:../../SPEC.org::*4.4 One connection per socket][SPEC 4.4]]).
+
+Then the junk. [[file:../../SPEC.org::*2.1 Packets to ignore][SPEC 2.1]] lists what is dropped silently: shorter than 16 bytes, a version other than 1, a foreign conn_id, a sender that isn't the peer. Unknown types are ignored too ([[file:../../SPEC.org::*3. Packet types][SPEC 3]]). Since chapter 5.5 your receiver reads ACKs, so the checks of chapter 5.7 apply to it as well. And dropping a packet also means surviving it: no datagram may crash an implementation.
+
+A receiver that ignores SYNs after the handshake fails like this:
+
+#+begin_example
+5.8.1  FAIL  a SYN in the middle of a connection gets a SYNACK and changes nothing  [testee: recv]
+  no SYNACK within 500 ms for a SYN repeated in the middle of the connection
+  Your program should have: answered the repeated SYN with a SYNACK within 500 ms and then written
+                            the whole stream to stdout.
+  next: a server that gets its connection's SYN again, at any point, answers with another SYNACK and
+        carries on: the client may have missed the first one (spec 4.3)
+  ...
+  |      9.4 ms  you received  DATA      conn_id=5eed1234 seq=1 txn=1 +4 bytes
+  |     11.6 ms  you sent      ACK       conn_id=5eed1234 cum=2 limit=1026 ack_txn=1 ack_delay=2082us nbits=0
+  |     11.6 ms  you received  SYN       conn_id=5eed1234
+#+end_example
+
+* What your program has to do now
+
+After the handshake, a SYN from the peer with the connection's conn_id gets a SYNACK, the same 16 bytes as the first time, and everything goes on as before. In case 5.8.1 the SYNACK must come within 500 ms; then two more packets and the FIN arrive, stdout must be =one,two,three\n=, your receiver ends its own direction as in chapter 5.5 and exits with status 0.
+
+In case 5.8.2 the suite delivers seq 0, fires 300 datagrams that must all be dropped, then delivers seq 1 and the FIN. Your receiver must still be running, ACK the rest as usual, and write exactly =before,after\n=. The junk comes from a fixed seed, so a failure repeats exactly.
+
+* Where it lands in your code
+
+Where your receiver looks at the type of a packet after the handshake, a SYN gets an answer. Your handshake already builds a SYNACK; after it, the answer must not touch anything else.
+
+The checks every packet passes since stage 1 protect against most junk. Between =recv= and the type decision, every field read must lie inside the datagram, and every computation with its length must stay correct for 0 to 15 bytes.
+
+The ACK handling from chapter 5.5 hasn't seen junk yet; the checks of chapter 5.7 belong in front of it. Before its FIN goes out your receiver's next seq is 0, so an ACK with cum=1 or more is impossible then.
+
+* The first step
+
+Case 5.8.1 needs a SYN after the handshake to get a SYNACK, and nothing else to change.
+
+* C you'll need
+
+*Reading a datagram safely.* Everything from [[file:5.7-sender-bogus-acks.org][chapter 5.7]] applies. Remember that =recv= returns =ssize_t=, -1 on an error. See [[file:../c-notes.org::#datagram-sizes][C notes: datagram sizes]] and [[file:../c-notes.org::#length-checks][C notes: checking a datagram's length before reading it]].
+
+*Signed and unsigned in one comparison.* A signed length compared with an unsigned size is converted to unsigned first, so -1 passes every "long enough" check. =-Wsign-compare=, part of =-Wextra=, warns about it; take that warning seriously in packet code.
+
+#+begin_src c
+ssize_t n = recv(sock, buf, sizeof buf, 0);   /* a weather station's datagram */
+if (n < 0) return;                            /* an error, not a huge length */
+if ((size_t)n < 8) return;                    /* too short for a reading */
+#+end_src
+
+*Finding a crash.* The junk is the same every run. Build with =-fsanitize=address,undefined= and read the report on stderr below the log. See [[https://clang.llvm.org/docs/AddressSanitizer.html][AddressSanitizer in the Clang documentation]].
+
+Free reading: [[https://beej.us/guide/bgnet/html/#recvman][Beej's Guide 9.18: recv(), recvfrom()]] and [[https://beej.us/guide/bgnet/html/#sonofdataencap][Beej's Guide 7.6: Son of Data Encapsulation]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =no SYNACK within 500 ms for a SYN repeated in the middle of the connection= | SYNs are ignored after the handshake. | The packet type decision after the handshake. |
+| =the testee's stdout is 8 bytes, expected 14 (the bytes that arrived are correct, but the rest is missing)= | The SYN reset the connection: cum went back to 0. | What answering a SYN changes. |
+| =no ACK with cum=3 for DATA seq=2 within 200 ms, and no ACK at all= | The receiver went back to waiting for a handshake. | What happens after the SYNACK. |
+| =the testee was killed by SIGSEGV after 300 junk datagrams= | A field is read beyond a short datagram, or a length underflows. | The checks every datagram passes; the ACK handling. |
+| =the testee exited with status 0 after 300 junk datagrams= | A junk ACK seemed to cover the receiver's own FIN. | The checks in front of the ACK handling. |
+| =the testee's stdout: the expected 13 bytes came back, followed by 37 bytes too many= | A packet with a foreign conn_id or version got through. | The checks every datagram passes. |
+
+Messages with numbers are shown as a typical run prints them.
+
+* Questions for when the group is green
+
+- What would a client that has sent half its stream see if a repeated SYN reset the connection?
+- A SYN with the right conn_id from a different address gets no answer. Why, if it could be the same client behind a new address?
+- What could an attacker who can send datagrams to your receiver, but can't see its traffic, still do?
+- Why is junk that is always the same better for you than junk that changes every run?

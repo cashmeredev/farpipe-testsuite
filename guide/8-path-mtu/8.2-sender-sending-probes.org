@@ -1,0 +1,136 @@
+#+title: 8.2 Sender: answering and sending probes
+#+startup: showall
+
+Your sender now answers PROBEs too, and asks its own: after the handshake it sends a PROBE of the largest size, repeats it when no answer comes, and after three unanswered tries moves to a smaller size. The rest of the search is chapter 8.3. All cases test the sender (=[testee: send]=).
+
+|  Case | Title                                                          |
+|-------+----------------------------------------------------------------|
+| 8.2.1 | the sender answers probes, too                                 |
+| 8.2.2 | after the handshake, the sender sends a PROBE                  |
+| 8.2.3 | the PROBE's seq says its size, and that many zero bytes follow |
+| 8.2.4 | the first PROBE tries 1456 bytes                               |
+| 8.2.5 | a PROBE that gets no answer is sent again                      |
+| 8.2.6 | the tries are at least 100 ms apart                            |
+| 8.2.7 | a PROBE_ACK ends the tries for that size                       |
+| 8.2.8 | after three unanswered tries, a smaller size                   |
+
+* What changes in the protocol, and why
+
+Both sides may send PROBEs, so both have to answer them ([[file:../../SPEC.org::*11. Path MTU probing][SPEC 11]]). That is case 8.2.1. The rest of the group is about the side that asks.
+
+The search starts as soon as the connection is open, with the largest size the local interface allows, capped at 1456. Most paths today carry 1456, so usually one round trip settles it.
+
+A PROBE without an answer proves little on its own: it, or its PROBE_ACK, may simply have been lost. So the sender tries the same size again after twice the round-trip time plus 2 ms, but at least 100 ms. Only after three tries without an answer does the size count as too large. The next size is the midpoint between the largest size known to work (1200 at the start) and the size that failed: (1200 + 1456) / 2 = 1328.
+
+A PROBE stands outside the stream: txn 0, not covered by ACKs, not counted against the limit. It runs alongside the data, on a timer of its own.
+
+#+begin_example
+ time     your sender                          the path
+    0 ms  PROBE 1456 (try 1)   ---- x          too large, or lost
+  100 ms  PROBE 1456 (try 2)   ---- x
+  200 ms  PROBE 1456 (try 3)   ---- x
+  300 ms  three tries without an answer: 1456 failed
+          PROBE 1328 (try 1)   ------------>
+                               <------------   PROBE_ACK seq=1328
+          1328 confirmed, no more tries for it
+#+end_example
+
+Case 8.2.8, correct; the suite answers no PROBEs, and never acknowledges the FIN, so the FIN is resent too:
+
+#+begin_example
+     2.8 ms  you sent      PROBE     conn_id=511d650e seq=1456 txn=0 +1456 bytes
+     2.9 ms  you sent      DATA      conn_id=511d650e seq=0 txn=0 +14 bytes
+...
+   103.2 ms  you sent      PROBE     conn_id=511d650e seq=1456 txn=0 +1456 bytes
+   203.5 ms  you sent      PROBE     conn_id=511d650e seq=1456 txn=0 +1456 bytes
+   303.6 ms  you sent      PROBE     conn_id=511d650e seq=1328 txn=0 +1328 bytes
+#+end_example
+
+A sender that doesn't answer PROBEs stops at the first case:
+
+#+begin_example
+8.2.1  FAIL  the sender answers probes, too  [testee: send]
+  no PROBE_ACK within 200 ms for a PROBE with 1300 bytes after the header, only: DATA
+    conn_id=65b770f0 seq=1 txn=2 flags=FIN
+  Your program should have: answered the PROBE with 1300 bytes with a PROBE_ACK within 200 ms.
+  next: answer every PROBE (type 5) with a PROBE_ACK (type 6): a 16-byte header with the
+        connection's conn_id, sent back to the address the PROBE came from; read with room for 16 +
+        1456 bytes so a large PROBE arrives whole (spec 3.3, 11)
+  ...
+  |     55.5 ms  you received  PROBE     conn_id=65b770f0 seq=1300 txn=0 +1300 bytes
+  |    106.0 ms  you sent      PROBE     conn_id=65b770f0 seq=1456 txn=0 +1456 bytes
+  |    206.2 ms  you sent      PROBE     conn_id=65b770f0 seq=1456 txn=0 +1456 bytes
+  |    206.3 ms  you sent      DATA      conn_id=65b770f0 seq=1 txn=2 flags=FIN
+#+end_example
+
+* What your program has to do now
+
+While it sends and waits, your sender answers every PROBE from its peer, as your receiver does since chapter 8.1.
+
+Within a second of the handshake, it sends its first PROBE: type 5, the connection's conn_id, 1456 in seq, 0 in flags and txn, then exactly that many zero bytes.
+
+If no PROBE_ACK for that size arrives within the wait (100 ms on loopback; the suite accepts 80 ms or more), it sends the same PROBE again, up to three tries in all. A PROBE_ACK whose seq is the size being tested confirms it, and no more PROBEs of that size go out. A PROBE_ACK with another seq confirms nothing.
+
+When the third try has gone unanswered for the same wait, the next PROBE tries the midpoint: 1328 after 1456 failed.
+
+None of this holds up the stream. DATA packets still carry at most 1200 bytes; chapter 8.4 lets them grow.
+
+* Where it lands in your code
+
+Answering a PROBE is the same behaviour as in your receiver: wherever your sender handles incoming packets by type, type 5 has to be answered there too.
+
+The first PROBE goes out once your sender learns that the handshake is complete.
+
+The tries need a deadline of their own, next to the one for resending DATA. The place where your sender waits with a timeout has to end at the earlier of the two and then handle whichever has passed, as it did for the SYN in stage 1.
+
+The search lasts as long as the connection: your sender has to know at any time which size it is testing, how often and when it last tried it, and what it has learned so far about sizes that worked and failed.
+
+A PROBE_ACK (type 6) is compared with the size being tested.
+
+* The first step
+
+Run =fpt next 8=. Once the receiver's cases pass, it stops at 8.2.1, which only needs your sender to answer a PROBE while it waits for the ACK of its FIN.
+
+* C you'll need
+
+*A buffer of zeros.* A local array without an initializer is not zeroed; one with ~= {0}~ is, as is every static array. =memset= zeroes a buffer that is reused. A PROBE built in a buffer that held a DATA packet sends stale stream bytes as padding.
+
+#+begin_src c
+unsigned char record[64] = {0};      /* all 64 bytes are zero */
+memcpy(record, "station 7", 9);      /* the rest stays zero */
+fwrite(record, 1, sizeof record, out);
+#+end_src
+
+*Waiting for the earlier of two deadlines.* After the wait, handle every moment that has passed: both may be due at once.
+
+#+begin_src c
+int64_t next = tea_at < egg_at ? tea_at : egg_at;   /* two kitchen timers */
+int64_t left = next - now_ms();
+if (left < 0) left = 0;
+poll(&p, 1, (int)left);
+if (now_ms() >= tea_at) { /* tea */ }
+if (now_ms() >= egg_at) { /* egg */ }
+#+end_src
+
+See [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]]. Free reading: [[https://beej.us/guide/bgnet/html/#poll][Beej's Guide 7.2: poll(), synchronous I/O multiplexing]].
+
+*What the interface allows.* On Linux, =getsockopt= with =IP_MTU= on a connected UDP socket returns the path MTU the kernel knows; see [[https://man7.org/linux/man-pages/man7/ip.7.html][ip(7)]]. Starting from 1456 directly is also correct.
+
+Background: [[https://www.rfc-editor.org/rfc/rfc8899.html#section-4.1][RFC 8899, section 4.1]] (why probes carry padding) and [[https://www.rfc-editor.org/rfc/rfc8899.html#section-4.2][section 4.2]] (what counts as confirmation).
+
+* Why it breaks
+
+| What the suite says                                                                                                          | Usual cause                                                                       | Where to look                                            |
+|------------------------------------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------+----------------------------------------------------------|
+| =no PROBE_ACK within 200 ms for a PROBE with 1300 bytes after the header, only: DATA conn_id=65b770f0 seq=1 txn=2 flags=FIN= | The sender doesn't handle type 5.                                                 | Where your sender handles incoming packets by type.      |
+| =no PROBE from the testee within 1 s of the handshake=                                                                       | No PROBE is sent, or it is sent before the handshake is complete.                 | Where the handshake completes.                           |
+| =the PROBE's padding isn't all zeros=                                                                                        | The padding comes from a buffer that held other data.                             | The buffer the PROBE is built in.                        |
+| =the second PROBE tried 1328 bytes after one unanswered PROBE with 1456, expected the same size again=                       | One unanswered try is taken as a failure.                                         | The count of tries for a size.                           |
+| =the PROBEs were 20, 20 ms apart, expected 100 ms or more=                                                                   | The wait is too short or in the wrong unit, or a try goes out on every wakeup.    | The wait for the next try; the condition for sending it. |
+| =confirmed sizes were probed again: 1456, 1456, 1456, 1328, 1328, 1328=                                                      | PROBE_ACKs are not read, or their seq is not compared with the size being tested. | Where type 6 is handled.                                 |
+
+* Questions for when the group is green
+
+- Why does the search start with the largest size instead of working up from 1200?
+- What would happen on a path with a 300 ms round trip if the wait stayed at 100 ms?
+- What would go wrong in the loss detection of stage 4 if PROBEs took a txn like DATA packets?

@@ -1,0 +1,114 @@
+#+title: 2.1 Receiver: acknowledging data
+#+startup: showall
+
+In this group the suite sends your receiver DATA packets after the handshake and checks the ACK that comes back for each one. stdout and the end of the stream come in [[file:2.2-receiver-stream-and-fin.org][chapter 2.2]]. All cases test the receiver (=[testee: recv]=).
+
+|   Case | Title                                                         |
+|--------+---------------------------------------------------------------|
+|  2.1.1 | after the handshake, a DATA packet gets an ACK                |
+|  2.1.2 | the ACK is 36 bytes: a header and a 20-byte body              |
+|  2.1.3 | the ACK says cum=1 once seq 0 has arrived                     |
+|  2.1.4 | the ACK's limit is past cum and its =ack_delay= is believable |
+|  2.1.5 | cum and txn follow along, packet by packet                    |
+|  2.1.6 | a duplicate is ACKed again and cum stays put                  |
+|  2.1.7 | the ACK reports the highest txn, not the latest               |
+|  2.1.8 | a packet that arrives early doesn't derail the receiver       |
+|  2.1.9 | payloads of 1456 and 0 bytes are accepted                     |
+| 2.1.10 | a DATA packet with an oversized payload is ignored            |
+| 2.1.11 | DATA with the wrong =conn_id= is ignored                      |
+
+* What changes in the protocol, and why
+
+UDP loses datagrams without telling the sender. So the receiver says what it has: after every DATA packet, an ACK tells the sender how far the stream has arrived without a hole. The sender sends a packet again until an ACK covers it.
+
+A *DATA packet* packet is the 16-byte header with =type 3=, followed by up to 1456 bytes of payload ([[file:../../SPEC.org::*3.1 DATA][SPEC 3.1]]). =seq= says where the packet belongs in the stream: 0, 1, 2, and so on. It counts packets, not bytes. =txn= counts transmissions: a packet sent a second time keeps its seq but carries a new txn.
+
+An *ACK packet* is the header with type 4, the connection's =conn_id=, and zeros in flags, reserved, seq, and txn, followed by a 20-byte body ([[file:../../SPEC.org::*3.2 ACK][SPEC 3.2]]). All numbers are big-endian.
+
+#+begin_example
+ offset  size  field
+    0     16   header: version 1, type 4, conn_id, the rest 0
+   16      4   cum        first seq still missing
+   20      4   limit      the sender may send seqs before this
+   24      4   txn        highest txn of any DATA packet received
+   28      4   ack_delay  microseconds since that packet arrived
+   32      2   nbits      0 (no bitmap before stage 4)
+   34      2   reserved   0
+   36 bytes in all
+#+end_example
+
+=cum= is the heart of the ACK ([[file:../../SPEC.org::*6.3 What the ACK says][SPEC 6.3]]): "every seq before this one has arrived". One number covers the whole beginning of the stream, so a lost ACK does no harm once a later one gets through. =limit= matters from stage 5 on ([[file:../../SPEC.org::*8. Flow control][SPEC 8]]); for now it only has to be past cum.
+
+A correct exchange (the log calls the ACK's txn =ack_txn=):
+
+#+begin_example
+  7.6 ms  you received  DATA  conn_id=5eed1234 seq=0 txn=0 +8 bytes
+  7.7 ms  you sent      ACK   conn_id=5eed1234 cum=1 limit=1025 ack_txn=0 ack_delay=19us nbits=0
+  7.8 ms  you received  DATA  conn_id=5eed1234 seq=1 txn=1 +8 bytes
+  7.8 ms  you sent      ACK   conn_id=5eed1234 cum=2 limit=1026 ack_txn=1 ack_delay=2us nbits=0
+#+end_example
+
+What =fpt next 2= prints for a receiver that still stops after the handshake:
+
+#+begin_example
+2.1.1  FAIL  after the handshake, a DATA packet gets an ACK  [testee: recv]
+  no ACK within 200 ms of DATA seq=0, and no packet at all from the testee after the SYNACK
+  Your program should have: answered the DATA packet (seq 0) with a packet of type ACK within 200
+                            ms.
+  next: after the handshake, keep reading packets and answer every DATA packet with an ACK (type 4),
+        sent to the address the DATA packet came from; for this step any ACK counts, even a bare
+        16-byte header (spec 6.2)
+  ...
+  |      7.1 ms  you received  SYN       conn_id=5eed1234
+  |      7.2 ms  you sent      SYNACK    conn_id=5eed1234
+  |      7.2 ms  you received  DATA      conn_id=5eed1234 seq=0 txn=0 +5 bytes
+#+end_example
+
+* What your program has to do now
+
+After the handshake, your receiver keeps reading datagrams. What [[file:../../SPEC.org::*2.1 Packets to ignore][SPEC 2.1]] says to ignore, and a DATA packet with more than 1456 bytes of payload, gets no reply.
+
+Every other DATA packet gets an ACK, sent right away to the peer. What it says depends on how the packet's seq compares with the first missing seq:
+
+- Equal: this is the packet the receiver was waiting for, and cum moves one up.
+- Lower: a duplicate, sent again because the sender missed an ACK. Its payload is discarded and cum stays, however old the copy. It still gets an ACK.
+- Higher: it arrived ahead of a hole. The receiver may drop it. Its ACK still names the hole as cum.
+
+So cum is a property of the stream so far, not of the packet that just arrived. Every ACK also reports the highest txn seen in any DATA packet that wasn't ignored; a late copy with a lower txn doesn't lower it.
+
+The ACK is one datagram of 36 bytes. limit is cum plus a window (the reference uses 1024), ack_delay can be 0. Payloads of 1456 and of 0 bytes are both accepted.
+
+* Where it lands in your code
+
+Whatever reads datagrams after the SYN is answered now has to keep doing so for the whole connection, with the same checks for invalid packets. If your receiver already reads in a loop, find out whether it is that place.
+
+The code that reads a datagram now also has to hand over the payload and the datagram's length. The code that turns header fields into bytes can build the ACK's header; the body follows it in the same buffer.
+
+* The first step
+
+Run =fpt next 2=. It stops at 2.1.1, which only needs your receiver to keep reading after the handshake and answer a DATA packet with any packet of type ACK, even a bare 16-byte header.
+
+* C you'll need
+
+*Byte order.* The body's fields go in most significant byte first, as the header's did in stage 1. See [[file:../c-notes.org::#byte-order][C notes: numbers in network byte order]], [[https://beej.us/guide/bgnet/html/#byte-order][Beej's Guide 3.2: Byte Order]], [[https://beej.us/guide/bgnet/html/#htonsman][Beej's Guide 9.12: htons(), htonl(), ntohs(), ntohl()]], and [[https://beej.us/guide/bgnet/html/#serialization][Beej's Guide 7.5: Serialization]].
+
+*One send, one datagram.* Every =send= or =sendto= on a UDP socket produces one datagram. Header and body sent with two calls arrive as two datagrams, and the suite sees an ACK with no body. Build the whole ACK in one buffer, then send it once:
+
+#+begin_src c
+uint8_t note[8];                    /* a whole record, built first ... */
+memset(note, 0, sizeof note);
+note[0] = 7;
+send(sock, note, sizeof note, 0);   /* ... then sent as one datagram */
+#+end_src
+
+=sizeof= of a pointer is 8, not the buffer's size; pass the length along. See [[https://beej.us/guide/bgnet/html/#sendtorecv][Beej's Guide 5.8: sendto() and recvfrom()]].
+
+*Datagram sizes.* A datagram that doesn't fit in the receive buffer is cut off without a word. The largest legal DATA packet is 1472 bytes; to notice a larger one, the buffer must hold more than that. See [[file:../c-notes.org::#datagram-sizes][C notes: datagram sizes]].
+
+*Wraparound.* A plain comparison of seq numbers passes this group; [[file:../c-notes.org::#unsigned-wraparound][C notes: numbers that wrap around]] has the proper one.
+
+* Questions for when the group is green
+
+- What exactly does cum promise the sender, and what does it leave open?
+- Why does a duplicate need an ACK at all? What must have happened on the sender's side?
+- seq already identifies a packet. What can a sender learn from txn that it can't learn from seq?

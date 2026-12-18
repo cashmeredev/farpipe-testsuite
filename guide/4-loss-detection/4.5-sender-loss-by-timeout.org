@@ -1,0 +1,82 @@
+#+title: 4.5 Sender: loss detected by timeout
+#+startup: showall
+
+Chapter 4.4 repairs a hole as soon as later packets reveal it. Some losses have no later packets: the tail of a stream, or a whole window lost at once. Only the timer catches those, and this group checks that it does, and that it backs off when its resends go unanswered. All cases test the sender (=[testee: send]=).
+
+| Case  | Title                                   |
+|-------+-----------------------------------------|
+| 4.5.1 | a lost tail is repaired by the timer    |
+| 4.5.2 | the timeout doubles each time it fires  |
+
+* What changes in the protocol, and why
+
+When the last packets of a stream are lost, nothing comes after them and the ACKs simply stop. No rule of chapter 4.4 will ever declare those packets lost. That is the job of the retransmission timer ([[file:../../SPEC.org::*7.3 Loss detected by timeout][SPEC 7.3]]): when packets are in flight and nothing new has been acknowledged for one timeout, every packet outstanding longer than the timeout is resent.
+
+Your sender has had this timer since chapter 2.4, over the whole window since 3.3, with a measured timeout since 4.3. So case 4.5.1 probably passes already.
+
+The new part is what happens when the resends go unanswered too. Then the path is overloaded or the receiver is gone, and resending at the same pace helps neither. So the timeout doubles after each timeout in a row, up to 64 times its base value, and drops back as soon as an ACK acknowledges something new. Your client does the same with the SYN ([[file:../../SPEC.org::*4.2 The client waits for an answer][SPEC 4.2]]), and TCP has done it since the 1980s ([[https://www.rfc-editor.org/rfc/rfc6298.html#section-5][RFC 6298, section 5]]).
+
+Case 4.5.2 ACKs nothing and measures the gaps between copies of seq 0. On the suite's short path the timeout sits at its 200 ms floor, so a correct sender resends at 200, 600 and 1400 ms. A sender whose timeout stays at 200 ms fails:
+
+#+begin_example
+4.5.2  FAIL  the timeout doubles each time it fires  [testee: send]
+  the gaps were 200, 200, 200 ms, expected each to be about twice the one before
+  Your program should have: resent seq 0 first after 150 to 450 ms and then waited about twice as
+                            long before each further copy.
+  next: each time the timeout fires again without an ACK acknowledging anything new, it doubles, up
+        to 64 times its base value (spec 7.3)
+  ...
+  |      2.9 ms  you sent      DATA      conn_id=b05be3e4 seq=0 txn=0 +14 bytes
+  |    203.0 ms  you sent      DATA      conn_id=b05be3e4 seq=0 txn=2 +14 bytes
+  |    403.1 ms  you sent      DATA      conn_id=b05be3e4 seq=0 txn=3 +14 bytes
+  |    603.0 ms  you sent      DATA      conn_id=b05be3e4 seq=0 txn=5 +14 bytes
+  ...
+#+end_example
+
+* What your program has to do now
+
+The timer keeps its rule: it runs while packets are in flight, starts over whenever an ACK acknowledges something new, and when it runs out, uncovered packets outstanding longer than the timeout are resent with new txns.
+
+What changes is the next wait. It is the base timeout from chapter 4.3 (srtt + 4 rttvar + 2 ms, at least 200 ms) times 2 for each timeout that fired in a row without new acknowledgment, but at most times 64.
+
+When an ACK acknowledges something new, through cum or a newly set bit, the wait goes back to the base value. An ACK that acknowledges nothing new changes nothing. A resend triggered by ACKs (chapter 4.4) is progress, not a timeout.
+
+* Where it lands in your code
+
+Three places are involved, by role: where your timer decides time is up and resends, which makes the next wait longer; where an ACK is found to acknowledge something new, which already restarts the timer and now also brings the wait back to the base value; and where the deadline for the next wait is computed.
+
+* The first step
+
+Run =fpt next 4.5=. 4.5.1 most likely passes. 4.5.2 needs the wait to double after each timeout without new acknowledgment.
+
+* C you'll need
+
+*Doubling with a cap.* Doubling n times is =base << n=. Cap n, not the result, so the shift can't overflow:
+
+#+begin_src c
+/* a hash table that starts with 16 slots and doubles on each resize, at most 16 times */
+size_t slots = (size_t)16 << (resizes < 16 ? resizes : 16);
+#+end_src
+
+*Big waits in small units.* A few seconds times 64 in microseconds is beyond a 32-bit =int=; multiply in =int64_t=.
+
+*The timer's reference point.* The timeout runs from the last new acknowledgment or the last timeout. If it restarts on any arriving datagram, or on every packet sent, it is postponed by things that aren't progress. See [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]].
+
+Free reading: [[https://www.rfc-editor.org/rfc/rfc6298.html#section-5][RFC 6298, section 5: Managing the RTO Timer]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =the stream isn't complete (after 3 s): 4 packets in order, FIN on seq=5= | The timer doesn't run when no ACK arrives, or resends only packets below a hole. | What starts the timer; what it resends. |
+| =the gaps were 200, 200, 200 ms, expected each to be about twice the one before= | The timeout never doubles. | Where the timer resends. |
+| =the gaps were 2, 4, 8 ms, and the first falls outside 150-450 ms= | The 200 ms floor is missing. | The base timeout. |
+| =the gaps were 200, 400, 400 ms, expected each to be about twice the one before= | The wait is reset by an ACK that acknowledges nothing new, or by the resend itself. | What brings the wait back to the base value. |
+| =testee 'send' exited with status 1= | The sender gives up after a few timeouts; giving up is stage 5's idle timeout, after 15 s. | Any limit on resends. |
+
+* Questions for when the group is green
+
+- Why does the timeout double instead of growing by a fixed amount?
+- Why does an ACK that acknowledges something new reset the wait completely, instead of halving it?
+- What should your sender do when the timer has fired ten times in a row during the stream? What does SPEC 10 say?
+- What would go wrong if a resend triggered by ACKs counted as a timeout?

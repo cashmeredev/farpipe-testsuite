@@ -1,0 +1,115 @@
+#+title: 2.3 Sender: sending the stream, FIN, and exit
+#+startup: showall
+
+Now the sender: it sends stdin as packets, one at a time, each after the ACK for the previous one, ends with a FIN, and exits once the FIN is ACKed. Here the suite plays a well-behaved receiver on a perfect link, so nothing has to be resent yet; that is [[file:2.4-sender-resending.org][chapter 2.4]]. All cases test the sender (=[testee: send]=).
+
+| Case   | Title                                                         |
+|--------+---------------------------------------------------------------|
+| 2.3.1  | the first DATA packet has seq 0, txn 0, and the start of the stream |
+| 2.3.2  | an empty stream is just a FIN                                 |
+| 2.3.3  | after the ACK for seq 0, the next piece of stdin goes out as seq 1 |
+| 2.3.4  | after the ACK for seq 0, a FIN on seq 1 ends a short stream   |
+| 2.3.5  | a 3000-byte stream takes several packets and ends with a FIN  |
+| 2.3.6  | a 5000-byte stream arrives intact                             |
+| 2.3.7  | no payload is larger than 1200 bytes                          |
+| 2.3.8  | seq numbers the stream, txn numbers the transmissions         |
+| 2.3.9  | the sender exits with status 0 once everything is ACKed       |
+| 2.3.10 | the sender doesn't leave while its FIN is unACKed             |
+
+* What changes in the protocol, and why
+
+Stop-and-wait is the simplest reliable protocol: send one packet, wait until it is acknowledged, send the next. It costs a round trip per packet, but later stages only refine it. The suite only checks what is visible on the wire, so a sender with many packets in flight, like the reference, passes these cases too.
+
+The sending side follows [[file:../../SPEC.org::*5. Sending data][SPEC 5]]. The stream goes out as DATA packets with seq 0, 1, 2, and so on, one number per packet. Each carries the next bytes of stdin, at most 1200; the protocol allows 1456, but only after the path has been probed in stage 8. Each packet sent also gets the next txn, starting at 0 ([[file:../../SPEC.org::*3.1 DATA][SPEC 3.1]]). Without resends, seq and txn are equal; chapter 2.4 is where they part.
+
+A packet is covered once an ACK's cum is past its seq. When stdin reaches its end, the sender sends one more DATA packet with the FIN flag on the next seq ([[file:../../SPEC.org::*9. End of stream and closing][SPEC 9]]). Empty input is the FIN alone, on seq 0. The sender is done when an ACK covers the FIN; before that it can't know the receiver has the end of the stream.
+
+A stream of 3000 bytes:
+
+#+begin_example
+ your sender                                  the suite (receiver)
+ read stdin: 1200 bytes
+ DATA seq=0 txn=0  +1200 bytes    ------>
+                                  <------     ACK cum=1
+ read stdin: 1200 bytes
+ DATA seq=1 txn=1  +1200 bytes    ------>
+                                  <------     ACK cum=2
+ read stdin: 600 bytes
+ DATA seq=2 txn=2  +600 bytes     ------>
+                                  <------     ACK cum=3
+ read stdin: end of input
+ DATA seq=3 txn=3  flags=FIN      ------>
+                                  <------     ACK cum=4
+ exit with status 0
+#+end_example
+
+A sender that still ends after the handshake meets this in =fpt next=:
+
+#+begin_example
+2.3.1  FAIL  the first DATA packet has seq 0, txn 0, and the start of the stream  [testee: send]
+  the sender exited with status 0 after the handshake without sending any DATA
+  Your program should have: kept running after the handshake and sent its first DATA packet.
+  next: after the handshake, read stdin and send its first bytes in a DATA packet with seq 0 and txn
+        0 (spec 3.1, 5)
+  ...
+  |      2.6 ms  you sent      SYN       conn_id=d73621b2
+  |      2.7 ms  you received  SYNACK    conn_id=d73621b2
+#+end_example
+
+* What your program has to do now
+
+After the handshake, the sender reads the first piece of stdin, at most 1200 bytes, and sends it as DATA with seq 0 and txn 0: the header with type 3, the connection's conn_id, flags 0, and the payload right after it. If stdin is empty, that first packet is the FIN instead: seq 0, the FIN flag, no payload.
+
+Then it waits for an ACK and reads its body. When cum is past the seq of the packet in flight, that packet is done, and the sender sends the next piece of stdin with the next seq and the next txn. When stdin reports its end, the next packet is the FIN, with no payload. An ACK that covers nothing new changes nothing.
+
+When an ACK covers the FIN, the sender exits with status 0, within 5 seconds. Until then it stays: case 2.3.10 never acknowledges the FIN and checks that your sender is still running 1.5 seconds later.
+
+The pieces don't need to be exactly 1200 bytes; reading from a pipe often returns less. What matters is that the payloads, put together in seq order, are exactly the bytes of stdin, each byte once.
+
+* Where it lands in your code
+
+Sending the stream has the same shape as the handshake: send something, wait for an answer with a timeout, decide. Whatever in your sender waits for a datagram with a timeout can serve here too.
+
+The code that turns header fields into bytes builds the DATA header; the payload follows in the same buffer, sent in one call. Reading an ACK needs something new: cum (and later the other body fields) from bytes 16 onward, in network byte order, and an ACK whose body is shorter than 20 bytes is rejected.
+
+* The first step
+
+Case 2.3.1 needs only the first packet: after the handshake, read from stdin and send what you got as DATA with seq 0 and txn 0.
+
+* C you'll need
+
+*Reading stdin to its end.* =read= returns the number of bytes it got, which may be fewer than asked; 0 means the end of the input, -1 an error. Only 0 means the end. =fread= keeps reading until it has the full count, so a short count from =fread= does mean end or error. For empty input, the first call already reports the end. See [[file:../c-notes.org::#reading-stdin][C notes: reading stdin to its end]]. Check for -1 before converting the result to =size_t=, where -1 becomes the largest possible size.
+
+*Building a datagram from a header and a payload.* =memcpy= copies a run of bytes, zero bytes included. The payload goes at offset 16; the datagram's length is 16 plus the payload's:
+
+#+begin_src c
+/* a record: 4-byte tag, then up to 60 bytes of text */
+uint8_t rec[64];
+memcpy(rec, "NOTE", 4);
+memcpy(rec + 4, text, text_len);   /* text_len <= 60 */
+send(sock, rec, 4 + text_len, 0);
+#+end_src
+
+*Setting a flag.* The FIN is bit value 1 in the flags byte; set it with ~|=~. [[file:../c-notes.org::#bit-flags][C notes: bit flags]].
+
+*Reading a number from the ACK.* The reverse of chapter 2.1: four bytes at offset 16, most significant first, into a =uint32_t=. [[file:../c-notes.org::#byte-order][C notes: numbers in network byte order]].
+
+Free reading: [[https://beej.us/guide/bgnet/html/#datagram][Beej's Guide 6.3: Datagram Sockets]], [[https://beej.us/guide/bgnet/html/#sendman][Beej's Guide 9.21: send(), sendto()]], and [[https://beej.us/guide/bgnet/html/#blocking][Beej's Guide 7.1: Blocking]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =no DATA packet from the testee within 1000 ms= | The sender is stuck before sending, often in a read that waits for more input than there is; in 2.3.2, the FIN for empty input is missing. | The code that reads stdin; the end-of-stdin case. |
+| =seq=0 came 5 times although the suite ACKed it with cum=1, and no seq=1 followed= | ACKs aren't read, or cum isn't compared with the packet in flight. | The code that reads an ACK; the decision after it. |
+| =after seq=0, the next new DATA packet has seq=1200, expected 1= | seq counts bytes instead of packets. | Where the next seq is computed. |
+| =the stream isn't complete (after 2 s): all 14 bytes arrived, but no FIN followed= | The end of stdin is noticed, but no FIN is sent. | The end-of-stdin case. |
+| =the largest payload was 1400 bytes, the limit without probing is 1200= | The read size allows more than 1200 bytes of payload. | The size you read from stdin. |
+| =the testee exited with status 0 although its FIN was never ACKed= | The sender leaves after sending the FIN instead of after its ACK. | What ends the sending. |
+
+* Questions for when the group is green
+
+- How long does stop-and-wait need for 100 KiB if a round trip takes 50 ms? What limits it, the link or the protocol?
+- If stdin came from a slow producer, say a person typing, what would your sender do with an ACK that arrives while it waits for input?
+- Why does the FIN need an ACK at all? What could go wrong if the sender left right after sending it?
+- Why might a sender send the FIN as a separate empty packet instead of setting the flag on the last piece of data?

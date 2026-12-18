@@ -1,0 +1,103 @@
+#+title: 8.4 Sender: larger DATA packets
+#+startup: showall
+
+The search of chapters 8.2 and 8.3 finds out what the path carries. This group puts the result to use: once a size is confirmed, new DATA packets carry that many bytes. It checks the other side of the rule just as strictly: a DATA packet never carries more than what was confirmed by the time it was sent. All cases test the sender (=[testee: send]=).
+
+|  Case | Title                                         |
+|-------+-----------------------------------------------|
+| 8.4.1 | DATA packets grow once a size is confirmed    |
+| 8.4.2 | DATA packets never outgrow what was confirmed |
+
+* What changes in the protocol, and why
+
+A packet carries at most the current payload size: 1200 bytes until probing has confirmed something larger, and never more than 1456 ([[file:../../SPEC.org::*5. Sending data][SPEC 5]]). Once a PROBE_ACK confirms a size, new DATA packets may carry up to that many bytes ([[file:../../SPEC.org::*11. Path MTU probing][SPEC 11]]).
+
+Every packet costs the same 44 bytes of headers and the same per-packet work in routers and programs, whatever its payload. Going from 1200 to 1456 bytes moves 21% more data with the same number of packets.
+
+The word "new" matters. A packet cut from the stream keeps its payload for good: if it is lost, it is resent with the same seq and the same bytes ([[file:../../SPEC.org::*3.1 DATA][SPEC 3.1]]). So packets cut before the confirmation keep their 1200 bytes, even if they go out for the first time after it. The suite looks only at the last 300 full packets of a long stream.
+
+The other half of the rule is the reason for the search. A size being probed, or one that failed, is not known to fit. A DATA packet of that size may vanish, and with it a piece of the stream that has to wait for a timeout. A size counts only once its PROBE_ACK has arrived.
+
+The switch in a correct run of case 8.4.1. Packets up to seq 53 were cut before the confirmation and keep 1200 bytes:
+
+#+begin_example
+     8.8 ms  you sent      PROBE     conn_id=14ba7a9d seq=1456 txn=0 +1456 bytes
+     8.8 ms  you received  PROBE_ACK conn_id=14ba7a9d seq=1456 txn=0
+     8.9 ms  you sent      DATA      conn_id=14ba7a9d seq=0 txn=0 +1200 bytes
+     ...
+     9.7 ms  you sent      DATA      conn_id=14ba7a9d seq=53 txn=53 +1200 bytes
+     9.7 ms  you sent      DATA      conn_id=14ba7a9d seq=54 txn=54 +1456 bytes
+     9.8 ms  you sent      DATA      conn_id=14ba7a9d seq=55 txn=55 +1456 bytes
+#+end_example
+
+Case 8.4.2 is harder. The path carries 1300 bytes and runs at 4 Mbit/s with a 40 ms delay, so the search runs while DATA flows. The suite checks every DATA packet against the largest size confirmed before it arrived: 1200, then 1264, then 1296, and so on.
+
+A sender whose packets never grow stops here:
+
+#+begin_example
+8.4.1  FAIL  DATA packets grow once a size is confirmed  [testee: send]
+  only 0 of the last 300 packets carry 1449 bytes or more, although 1456 was confirmed
+  Your program should have: cut the later packets of a 3 MB stream to the confirmed size of 1456
+                            bytes, and none larger.
+  next: once a PROBE_ACK has confirmed a size, new DATA packets may carry up to that many bytes;
+        packets already cut may keep their size (spec 5, 11)
+  ...
+  |     72.0 ms  you sent      DATA      conn_id=bd477a7d seq=2483 txn=2483 +1200 bytes
+  |     72.0 ms  you received  ACK       conn_id=bd477a7d cum=2484 limit=3508 ack_txn=2483 ack_delay=0us nbits=0
+  |     72.0 ms  you sent      DATA      conn_id=bd477a7d seq=2484 txn=2484 +1200 bytes
+#+end_example
+
+* What your program has to do now
+
+The payload size starts at 1200. When a PROBE_ACK confirms a size, that size becomes the payload size for every packet cut from the input from then on; the last packet of the stream may be shorter, as always.
+
+A packet that has been cut keeps its length and its bytes until an ACK covers it. Its resends are byte for byte the same, whatever the payload size is by then.
+
+The size being probed is never used for DATA before its PROBE_ACK arrives, and a failed size never. No DATA packet carries more than 1456 bytes.
+
+Every packet should also leave with the IP "don't fragment" bit set, so that a PROBE that is too large is dropped instead of split. The suite runs on loopback, where nothing is split, so it can't see the bit; the C notes below say how to set and check it.
+
+* Where it lands in your code
+
+The place to look is where your sender reads its input and cuts it into packets. The amount it takes for each packet now has to follow what a PROBE_ACK confirmed during the connection.
+
+Packets waiting for their ACK must have room for 1456 bytes of payload, and a resend must go out with the length that packet had when it was cut. A resend whose length is computed from the current payload size changes after a confirmation, and the suite reports a packet resent with a different payload.
+
+Packets cut long before the limit lets them go out keep their 1200 bytes. That is allowed, but it delays the larger size on the network.
+
+* The first step
+
+Case 8.4.1 confirms 1456 right away. It only needs new packets cut at the confirmed size from then on, never past 1456.
+
+* C you'll need
+
+*Setting the "don't fragment" bit.* On Linux the socket option =IP_MTU_DISCOVER= at level =IPPROTO_IP= controls it. =IP_PMTUDISC_PROBE= sets the bit and lets your program send any size up to the interface's MTU, which suits a program that probes itself. =IP_PMTUDISC_DO= also refuses packets larger than what the kernel believes about the path. Like every =setsockopt= call, it takes a pointer to the value and its size:
+
+#+begin_src c
+int on = 1;   /* another option, same pattern: allow reusing a local address */
+if (setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) < 0)
+  perror("setsockopt");
+#+end_src
+
+Free reading: [[https://beej.us/guide/bgnet/html/#setsockoptman][Beej's Guide 9.20: setsockopt(), getsockopt()]] and [[https://man7.org/linux/man-pages/man7/ip.7.html][ip(7)]]. To see the bit, run =sudo tcpdump -i lo -v udp=: packets that carry it are marked =[DF]=.
+
+*A send that is too large.* With the bit set, =send= fails with =EMSGSIZE= when a packet exceeds what the local interface allows. For a PROBE that is an answer, faster than three timeouts. Free reading: [[https://beej.us/guide/bgnet/html/#errnoman][Beej's Guide 9.10: errno]].
+
+[[https://www.rfc-editor.org/rfc/rfc8899.html#section-4.2][RFC 8899, section 4.2]] explains why only a confirmed size may be used.
+
+* Why it breaks
+
+| What the suite says                                                                                                              | Usual cause                                                                       | Where to look                                           |
+|----------------------------------------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------------------+---------------------------------------------------------|
+| =only 0 of the last 300 packets carry 1449 bytes or more, although 1456 was confirmed=                                           | New packets are still cut at a fixed 1200 bytes.                                  | The code that cuts the input into packets.              |
+| =DATA seq=54 carries 1472 bytes, the maximum is 1456=                                                                            | The header is counted into the payload, or a confirmed size isn't capped at 1456. | The code that cuts packets; what a PROBE_ACK changes.   |
+| =DATA seq=0 carries 1456 bytes, but the largest size confirmed by then was 1200=                                                 | The size being probed is used for DATA before its PROBE_ACK arrives.              | Where the payload size changes: only on a confirmation. |
+| =seq=40 was resent with a different payload (1200 bytes the first time, 1456 bytes in txn=97)=                                   | A resend takes its length from the current payload size.                          | The resend.                                             |
+| =only 41 of the last 300 packets carry 1293 bytes or more, although a size near 1300 was confirmed= (in 8.4.2; the numbers vary) | The sender cuts far ahead, so old 1200-byte packets still go out at the end.      | How far ahead your sender cuts packets.                 |
+
+* Questions for when the group is green
+
+- What would have to happen to packets already cut if the confirmed size shrank?
+- What would go wrong on a real path if the "don't fragment" bit weren't set?
+- Why does a size count only once its PROBE_ACK has arrived, not as soon as the PROBE went out without an error?
+- How much of the stream would your sender have cut at 1200 bytes before the first PROBE_ACK could arrive over a 100 ms round trip?

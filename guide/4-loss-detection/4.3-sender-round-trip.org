@@ -1,0 +1,95 @@
+#+title: 4.3 Sender: measuring the round trip
+#+startup: showall
+
+Your sender's timer has waited a fixed 200 ms since chapter 2.4. On a path whose round trip is longer than that, every packet looks lost before its ACK can be back. This group makes the sender measure the round trip and derive its timeout from it. All cases test the sender (=[testee: send]=).
+
+| Case  | Title                                            |
+|-------+--------------------------------------------------|
+| 4.3.1 | the timeout follows the round trip time          |
+| 4.3.2 | on a 220 ms path nothing is resent without need  |
+
+* What changes in the protocol, and why
+
+A retransmission timeout has to be longer than an ACK normally takes, or the sender resends packets that weren't lost, and not much longer, or every real loss stalls the stream. Both bounds depend on the path, so the sender has to keep measuring it.
+
+A sample is the time from sending a packet to receiving the ACK for it. This is where txn pays off ([[file:../../SPEC.org::*7.1 Round-trip time][SPEC 7.1]]). An ACK reports the highest txn the receiver has seen, and a txn names one transmission. So when an ACK reports a txn higher than any before it, the sender knows exactly which transmission arrived and when it left, even for the third copy of a packet. TCP can't tell copies apart and throws such samples away. From the elapsed time the sender subtracts =ack_delay=, as long as the result doesn't drop below the smallest sample seen so far.
+
+The first sample comes from the handshake: from sending the SYN to receiving the answer that completes it. If the SYN went out more than once, the answer can't be matched to one copy, and there is no sample.
+
+Samples are smoothed as in TCP ([[https://www.rfc-editor.org/rfc/rfc6298.html#section-2][RFC 6298, section 2]]). The first sample sets srtt to the sample and rttvar to half of it. Each later sample sets rttvar to 3/4 of itself plus 1/4 of |srtt - sample|, and then srtt to 7/8 of itself plus 1/8 of the sample. The timeout is srtt + 4 rttvar + 2 ms, never less than 200 ms ([[file:../../SPEC.org::*7.3 Loss detected by timeout][SPEC 7.3]]).
+
+On the 220 ms path of this group, the handshake gives srtt 220 ms and rttvar 110 ms, so the first timeout is 220 + 440 + 2 = 662 ms. Further samples of 220 ms shrink it: 662, 552, 470, 408, 361 ms, closing in on 222 ms.
+
+A sender with a fixed 200 ms timer resends too early:
+
+#+begin_example
+4.3.1  FAIL  the timeout follows the round trip time  [testee: send]
+  seq=0 was resent after 200 ms on a path with a 220 ms round trip
+  Your program should have: waited longer than the 220 ms round trip, measured during the handshake,
+                            before resending seq 0.
+  next: the timeout comes from the measured round trip: srtt + 4 rttvar + 2 ms, at least 200 ms. The
+        first sample is the handshake, the time from sending the SYN to receiving the SYNACK, so the
+        timeout fits the path before the first ACK arrives (spec 7.1, 7.3)
+  ...
+  |      2.5 ms  you sent      SYN       conn_id=e4f34db9
+  |    222.7 ms  you received  SYNACK    conn_id=e4f34db9
+  |    222.8 ms  you sent      DATA      conn_id=e4f34db9 seq=0 txn=0 +14 bytes
+  |    222.9 ms                (the suite treats seq=0 txn=0 as lost)
+  |    422.9 ms  you sent      DATA      conn_id=e4f34db9 seq=0 txn=2 +14 bytes
+#+end_example
+
+A correct sender resends seq 0 about 662 ms after its first copy.
+
+* What your program has to do now
+
+If the SYN went out only once, the time until the handshake completes is the first sample. Otherwise there is no sample yet.
+
+From then on, whenever an ACK reports a txn higher than any ACK before it, the sender takes the time since that transmission left as a sample, subtracts ack_delay unless the result would drop below the smallest sample so far, and updates srtt and rttvar. Every transmission counts, new or resent.
+
+The timer from chapters 2.4 and 3.3 uses srtt + 4 rttvar + 2 ms, at least 200 ms. Before the first sample, it stays at 200 ms.
+
+* Where it lands in your code
+
+The handshake code gets one more job: knowing when the SYN went out, and whether more than once.
+
+The code that handles an ACK now also has to answer "when did transmission number t leave?". The transmission an ACK reports is the latest copy of some packet in flight. The ACK that reports it often also covers that packet, so take the sample before you forget the packet.
+
+srtt, rttvar and the timeout live as long as the connection. The code that sets the timer reads the timeout instead of a constant.
+
+* The first step
+
+Case 4.3.1 needs only the handshake sample: compute the timeout from the time between SYN and SYNACK and use it for resending. Samples from ACKs come with 4.3.2.
+
+* C you'll need
+
+*Units.* Keep all times in microseconds in a signed 64-bit integer and convert only at the edges: ack_delay arrives in microseconds, =poll= wants milliseconds. Mixing units gives timeouts a thousand times off, and nothing crashes.
+
+*Fractions with integers.* Multiply first, then divide: =x * 7 / 8= keeps the precision that =x / 8 * 7= throws away.
+
+#+begin_src c
+/* average speed in km/h from metres and seconds */
+int64_t kmh = metres * 3600 / (seconds * 1000);
+#+end_src
+
+*Absolute differences.* |srtt - sample| needs a signed type; with unsigned operands a negative difference wraps to a huge number. Use =int64_t= and =llabs=. See [[file:../c-notes.org::#unsigned-wraparound][C notes: numbers that wrap around]].
+
+*The clock.* Samples are differences of =CLOCK_MONOTONIC= readings; see [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]].
+
+Free reading: [[https://www.rfc-editor.org/rfc/rfc6298.html#section-2][RFC 6298, section 2: The Basic Algorithm]], [[https://www.rfc-editor.org/rfc/rfc6298.html#section-3][section 3: Taking RTT Samples]], and [[https://www.rfc-editor.org/rfc/rfc9002.html#section-5][RFC 9002, section 5: Estimating the Round-Trip Time]] on how QUIC, which numbers every transmission like txn does, handles samples.
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =seq=0 was resent after 200 ms on a path with a 220 ms round trip= | The timeout is still a constant, or the handshake gives no sample. | The handshake; where the timer reads its timeout. |
+| =seq=0 was resent after 3 ms on a path with a 220 ms round trip= | The 200 ms floor is missing, or the unit is wrong. | The timeout formula. |
+| =no second copy of DATA seq=0 within 3000 ms= | The timeout is far too long, often microseconds taken as milliseconds. | The units in the timeout formula. |
+| =the testee resent seq 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, but nothing was lost= (in 4.3.2) | A sample is taken from the wrong transmission. | The sample: which txn, and whose sending time. |
+| =the stream isn't complete (after 6 s): 4 packets in order, no FIN yet= | A negative difference wrapped around as unsigned, so rttvar explodes. | The absolute difference in the rttvar update. |
+
+* Questions for when the group is green
+
+- Why is the first timeout, 662 ms on a 220 ms path, so much longer than the round trip?
+- TCP must not take a sample from a retransmitted segment. Why not, and why may farpipe?
+- Why is ack_delay subtracted only as long as the result stays above the smallest sample?
+- If the SYN was resent, what could go wrong if the sender took the time from the first SYN anyway?

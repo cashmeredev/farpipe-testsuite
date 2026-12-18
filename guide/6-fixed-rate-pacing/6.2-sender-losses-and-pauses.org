@@ -1,0 +1,106 @@
+#+title: 6.2 Sender: the rate through losses and pauses
+#+startup: showall
+
+In [[file:6.1-sender-fixed-rate.org][chapter 6.1]] your sender learned to hold a rate on a path where nothing goes wrong. This group combines pacing with what your sender already does: it resends lost packets, and it stops at the receiver's limit. Neither may change the rate. All cases test the sender in its fixed-rate mode (=[testee: send_fixed]=).
+
+|  Case | Title                                   |
+|-------+-----------------------------------------|
+| 6.2.1 | loss changes what is sent, not how fast |
+| 6.2.2 | a pause doesn't earn a burst            |
+
+* What changes in the protocol, and why
+
+[[file:../../SPEC.org::*12. Sending rate][SPEC 12]] says two things about the fixed rate that only matter when something interrupts the flow.
+
+First, a retransmission counts like any other packet, and a loss doesn't change the rate: "a loss means 'send this packet again' and nothing more." The rate is a promise about how much the sender puts on the path per second, new or resent. Retransmissions sent on top of the rate exceed it whenever there is loss, which on a full link causes more loss. A sender that slows down after each loss drifts below the rate for no reason. The loss detection of [[file:../../SPEC.org::*7. Detecting loss][SPEC 7]] still decides /what/ is sent next, retransmissions ahead of new data; pacing alone decides /when/.
+
+Second, the burst limit: never more at once than the rate allows in 1 ms, with a minimum of two packets, "not even after a pause." A pause happens whenever the sender waits for something other than the rate, most often the limit of [[file:../../SPEC.org::*8. Flow control][SPEC 8]]. During the pause, the moment the next packet was due slips into the past. Catching up with all of it would send the whole pause's worth at once, the very burst pacing exists to prevent. So the sender may not save up sending time. A common picture is a bucket of tokens: tokens flow in at the rate, each byte sent takes one, and the bucket only holds the allowed burst.
+
+#+begin_example
+ the limit holds the sender for 500 ms, then moves
+
+ saving up:   ||||||||  (pause)   |||||||||||||||||||||||||  500 ms of packets at once
+ not saving:  ||||||||  (pause)   ||  |  |  |  |  |  |  ...  a 1 ms burst, then paced
+#+end_example
+
+Case 6.2.1 at the first loss. The retransmission of seq 5 takes the next slot, and the spacing stays the same:
+
+#+begin_example
+    18.2 ms  you sent      DATA      conn_id=1f0c00a7 seq=5 txn=5 +1200 bytes
+    18.2 ms                (the suite treats seq=5 txn=5 as lost)
+    23.5 ms  you sent      DATA      conn_id=1f0c00a7 seq=6 txn=6 +1200 bytes
+    23.5 ms  you received  ACK       conn_id=1f0c00a7 cum=5 limit=1029 ack_txn=6 ack_delay=10us nbits=8 bitmap=80
+    28.8 ms  you sent      DATA      conn_id=1f0c00a7 seq=5 txn=7 +1200 bytes
+    32.9 ms  you sent      DATA      conn_id=1f0c00a7 seq=7 txn=8 +1200 bytes
+...
+  2245.5 ms                (measured 2.00 Mbit/s over 464 DATA packets)
+#+end_example
+
+A sender that lowers its rate with every loss stops here:
+
+#+begin_example
+6.2.1  FAIL  loss changes what is sent, not how fast  [testee: send_fixed]
+  the testee sent at 1.16 Mbit/s, expected 2 Mbit/s (accepted: 1.8 to 2.2)
+  Your program should have: kept sending at 2 Mbit/s, within 10%, retransmissions included, while
+                            one transmission in ten was lost.
+  next: a loss means "send this packet again" and nothing more: the rate stays where it is (spec 12)
+  ...
+  |   3740.8 ms  you received  ACK       conn_id=2d2406b1 cum=405 limit=1429 ack_txn=449 ack_delay=5us nbits=0
+  |   3751.2 ms  you sent      DATA      conn_id=2d2406b1 seq=405 txn=450 +1200 bytes
+  |   3751.2 ms  you received  ACK       conn_id=2d2406b1 cum=406 limit=1430 ack_txn=450 ack_delay=5us nbits=0
+  |   3760.4 ms  you sent      DATA      conn_id=2d2406b1 seq=406 txn=451 +1200 bytes
+#+end_example
+
+The packets are about 10 ms apart, half the rate.
+
+* What your program has to do now
+
+Every DATA packet takes its turn at the rate, whatever kind it is: new data, a retransmission after an ACK-detected loss or a timeout, or the FIN. A packet declared lost is sent again ahead of new data, at the next moment that is due: not at once, not later. The rate never changes during the transfer.
+
+Over the whole of case 6.2.1, which loses one transmission in ten, the rate over everything your sender sends must be within 10% of 2 Mbit/s.
+
+When the limit doesn't allow the next seq, your sender stops, as in stage 5. When the limit moves again, it sends at most what the rate allows in 1 ms, but at least two packets, and then paces as before. In case 6.2.2, at 8 Mbit/s, no more than 45,000 bytes may arrive in the first 30 ms after the release, where 30,000 is what the rate allows.
+
+* Where it lands in your code
+
+Two decisions meet here: which packet goes next (a retransmission first, otherwise new data within the limit), and when it may go (the pacing from chapter 6.1). Check that every send of a DATA packet, wherever the loss was found, waits for its moment like new data does.
+
+Nothing that slows the sender after a loss, a smaller rate or a longer wait, belongs in the fixed-rate mode.
+
+The pause is handled where the next packet's moment is compared with the current time: right before a packet goes out, that moment may not lie further in the past than the allowed burst. How you express the ceiling is up to you; the token bucket above is one way to think about it.
+
+* The first step
+
+Case 6.2.1 runs a 500 kB transfer with every tenth transmission lost. Check that every retransmission waits for its turn at the rate like new data, and that nothing changes the rate when a loss is detected.
+
+* C you'll need
+
+*Clamping a value.* A comparison and an assignment, but the types have to fit. With unsigned types, =now - burst= with =now= smaller than =burst= wraps around to a huge number, and the comparison quietly goes the wrong way. Keep times as =int64_t=, as [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]] recommends.
+
+#+begin_src c
+/* a thermostat accepts settings from 5 to 30 degrees */
+int64_t setting = requested;
+if (setting < 5) setting = 5;
+if (setting > 30) setting = 30;
+#+end_src
+
+*Doubles for rates.* Rates and intervals can also be =double=. Converting to an integer truncates toward zero; =(int64_t)(0.9999)= is 0. Adding a small =double= to a very large one loses precision, so don't keep absolute times since 1970 in microseconds as a =double=.
+
+Free reading: [[https://en.wikipedia.org/wiki/Token_bucket][Token bucket (Wikipedia)]], [[https://beej.us/guide/bgnet/html/#poll][Beej's Guide 7.2: poll(), synchronous I/O multiplexing]].
+
+* Why it breaks
+
+| What the suite says                                                                                    | Usual cause                                                            | Where to look                                            |
+|--------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------+----------------------------------------------------------|
+| =the testee sent at 1.16 Mbit/s, expected 2 Mbit/s (accepted: 1.8 to 2.2)= (in 6.2.1)                  | The sender lowers its rate, or waits longer, after a loss.             | What happens when a packet is declared lost.             |
+| =the testee sent at 2.23 Mbit/s, expected 2 Mbit/s (accepted: 1.8 to 2.2)= (in 6.2.1)                  | Retransmissions go out at once, outside the pacing.                    | Where retransmissions are sent.                          |
+| =the stream isn't complete (...)= (in 6.2.1)                                                           | A resend waits for a moment that never comes.                          | The path a retransmission takes.                         |
+| =the first 1024 packets didn't arrive within 8 s: ...=                                                 | The sender doesn't send up to the limit, or much slower than 8 Mbit/s. | The limit check; the packet-time computation.            |
+| =528960 bytes arrived in the 30 ms after a half-second pause, at 8 Mbit/s that should be about 30,000= | The sender saved up sending time during the pause.                     | Where the next moment is compared with the current time. |
+
+* Questions for when the group is green
+
+- A link that loses packets because it is overloaded, and a fixed-rate sender that never slows down: what happens to the losses? Who should choose the rate then?
+- Why do retransmissions go ahead of new data? What would the receiver see otherwise?
+- Which other things could stop a sender for a while, and does the burst rule apply to all of them?
+- How large may a burst be at 1 Gbit/s? Could your program send that in one go?

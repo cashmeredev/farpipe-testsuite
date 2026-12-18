@@ -1,0 +1,94 @@
+#+title: 5.7 Sender: ACKs that can't be right
+#+startup: showall
+
+So far every ACK the suite sent your sender was honest. In this group some aren't: they acknowledge packets that were never sent, report a transmission that never happened, are cut off, or belong to another connection. Your sender has to ignore each of them completely and survive a stream of random junk. All cases test the sender (=[testee: send]=).
+
+| Case  | Title                                              |
+|-------+----------------------------------------------------|
+| 5.7.1 | an ACK for packets that were never sent is ignored |
+| 5.7.2 | an ACK that reports a txn never used is ignored    |
+| 5.7.3 | a malformed ACK is ignored                         |
+| 5.7.4 | an ACK with the wrong conn_id is ignored           |
+| 5.7.5 | 300 junk datagrams don't disturb a sender          |
+
+* What changes in the protocol, and why
+
+A UDP socket accepts datagrams from anyone who knows its port: corrupted ones, leftovers from an earlier connection, ones from a buggy peer or an attacker. A false ACK is the most dangerous: a sender that believes it throws away packets it still needs, and the stream gets a hole nobody fills, or the sender exits while the receiver still waits.
+
+An ACK that fails any of four tests is ignored as a whole, with no reply and no effect, its limit included:
+
+- Its conn_id must be the connection's, and it must come from the peer's address ([[file:../../SPEC.org::*2.1 Packets to ignore][SPEC 2.1]]).
+- It must be long enough ([[file:../../SPEC.org::*3.2 ACK][SPEC 3.2]]): at least a 20-byte body, plus nbits / 8 bytes when it announces a bitmap.
+- Its cum must not be past the next seq the sender would send ([[file:../../SPEC.org::*5. Sending data][SPEC 5]]). Equal is fine: "everything you sent has arrived".
+- Its txn must be before the next txn the sender would use.
+
+If one field is impossible, nothing in the datagram can be trusted, so nothing of it is used.
+
+A sender that believes an ACK with cum=500 takes it as covering its whole stream and exits:
+
+#+begin_example
+5.7.1  FAIL  an ACK for packets that were never sent is ignored  [testee: send]
+  the testee exited with status 0 after an ACK with cum=500: it took that ACK as covering its whole
+    stream
+  Your program should have: ignored an ACK with cum=500 and sent DATA seq 0 again within 1.5 s.
+  next: an ACK whose cum is past the next seq you would send acknowledges packets you never sent:
+        ignore the whole ACK, so the packet in flight is still resent (spec 5)
+  ...
+  |      3.4 ms  you sent      DATA      conn_id=ed5161cc seq=0 txn=0 +14 bytes
+  |      3.5 ms  you received  ACK       conn_id=ed5161cc cum=500 limit=1524 ack_txn=0 ack_delay=0us nbits=0
+  |      3.5 ms  you sent      DATA      conn_id=ed5161cc seq=1 txn=1 flags=FIN
+#+end_example
+
+* What your program has to do now
+
+In cases 5.7.1 to 5.7.4 your sender sends at most seq 0 and the FIN. The suite doesn't acknowledge them but answers with ACKs that would cover seq 0 if they were true: cum=500; a plausible cum=1 with txn=9999; two cut-off ACKs (a 19-byte body, and one announcing a 64-bit bitmap that isn't there); and a perfect one with a foreign conn_id. Each time your sender must resend seq 0 within 1.5 seconds and finish normally once a real ACK comes, with status 0.
+
+Case 5.7.5 sends a 100 KiB stream through a well-behaved suite that adds four junk datagrams to each ACK, 300 in all: too short, wrong version, foreign conn_id, unknown type, cut off, impossible cum or txn. The junk is the same on every run. Your sender drops all of it, delivers the stream intact, and exits with status 0.
+
+* Where it lands in your code
+
+All of this happens before your sender acts on an ACK. The checks every packet passes (header length, version, conn_id, address) are probably already where a datagram is read; make sure ACKs go through them too.
+
+Where an ACK's bytes become its fields, the datagram's length is compared with what is about to be read, before reading: first the 20-byte body, then, once nbits is known, the bitmap.
+
+The cum and txn checks compare with the next seq and the next txn your sender would use. They come after the ACK has been read and before anything changes because of it: no cum, no bitmap, no round-trip sample, no limit.
+
+* The first step
+
+Case 5.7.1 needs one comparison: an ACK whose cum is past the next seq your sender would send changes nothing.
+
+* C you'll need
+
+*Lengths before bytes.* =recv= tells you how long the datagram was. Reading a field past that length reads leftovers of an earlier datagram, or past the buffer. Compare first, then read. See [[file:../c-notes.org::#length-checks][C notes: checking a datagram's length before reading it]].
+
+*Subtracting sizes.* A =size_t= length of 10 minus 16 isn't -6 but close to 2^64, and every later check passes. Check the minimum before subtracting:
+
+#+begin_src c
+/* a record of a 4-byte id followed by readings of 2 bytes each */
+if (n < 4) return;
+size_t count = ((size_t)n - 4) / 2;
+#+end_src
+
+*Sanitizers.* Compiling with =-fsanitize=address,undefined= stops the program at the first out-of-bounds access, with the line in the report on stderr below the log. See [[https://clang.llvm.org/docs/AddressSanitizer.html][AddressSanitizer in the Clang documentation]].
+
+Free reading: [[https://beej.us/guide/bgnet/html/#recvman][Beej's Guide 9.18: recv(), recvfrom()]] and [[https://beej.us/guide/bgnet/html/#serialization][Beej's Guide 7.5: Serialization]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =the testee exited with status 0 after an ACK with cum=500: it took that ACK as covering its whole stream= | cum isn't compared with the next seq. | The checks before an ACK is acted on. |
+| =no second copy of DATA seq=0 within 1500 ms after an ACK with txn=9999; the testee went on with seq=1, so it took that ACK as real= | txn isn't compared with the next txn, or not wrap-aware. | The same checks. |
+| =no second copy of DATA seq=0 within 1500 ms after two malformed ACKs; the testee went on with seq=1, so it took that ACK as real= | Body or bitmap length isn't checked. | Where an ACK's bytes become fields. |
+| =the testee was killed by SIGSEGV after two malformed ACKs= | The bitmap is read past the datagram. | Where the bitmap is read. |
+| =no second copy of DATA seq=0 within 1500 ms after an ACK with a different conn_id; the testee went on with seq=1, so it took that ACK as real= | The conn_id check skips some packet types. | The checks every packet passes. |
+| =the stream isn't complete after 10 s: 52 packets in order, no FIN yet= (in 5.7.5) | A junk ACK was believed. | The checks before an ACK is acted on. |
+
+Messages with numbers are shown as a typical run prints them.
+
+* Questions for when the group is green
+
+- Why is it safer to ignore an impossible ACK as a whole than to use the parts that look right?
+- cum equal to the next seq is allowed, one past it is not. Why exactly there?
+- Which of these checks would stop an attacker who can see your packets? Which only stop accidents?
+- What can a false DATA packet do to a receiver, and which checks protect it?

@@ -1,0 +1,109 @@
+#+title: 3.1 Receiver: keeping packets that arrive early
+#+startup: showall
+
+From stage 3 on the sender keeps many packets in flight, so a single loss leaves every packet behind it arriving early. This group teaches your receiver to keep those packets and to deliver them in order once the hole is filled. All cases test the receiver (=[testee: recv]=).
+
+| Case  | Title                                                     |
+|-------+-----------------------------------------------------------|
+| 3.1.1 | a packet that arrives early is kept                       |
+| 3.1.2 | a kept packet's payload reaches stdout in its place       |
+| 3.1.3 | a kept packet that arrives twice is written once          |
+| 3.1.4 | six packets in reverse order come out in the right order  |
+| 3.1.5 | a whole window waits for one missing packet               |
+| 3.1.6 | a packet at the limit is not kept                         |
+| 3.1.7 | once the limit has moved past it, that packet is accepted |
+| 3.1.8 | 300 shuffled packets come out in order                    |
+
+* What changes in the protocol, and why
+
+When packet 5 of 20 is lost, packets 6 to 19 still arrive. A receiver that drops them forces the sender to send all of them again. So the receiver keeps them, waits for the missing packet, and then delivers the whole run at once.
+
+[[file:../../SPEC.org::*6.1 What the receiver does with a DATA packet][SPEC 6.1]] states the rule. A DATA packet whose seq is before cum is an old duplicate; one whose seq isn't before the announced limit is too far ahead; one the receiver already holds is a duplicate too. All three are discarded. Every other packet is stored. The stream goes to the application in order and exactly once.
+
+cum is still the first seq missing ([[file:../../SPEC.org::*6.3 What the ACK says][SPEC 6.3]]). What is new is how far it moves: when the missing packet arrives, cum moves past it and past every stored packet that follows without a gap.
+
+The limit keeps this finite. The receiver promises room for every packet before the limit, and the sender promises not to send at or past it ([[file:../../SPEC.org::*8. Flow control][SPEC 8]]). The limit is the first seq the application hasn't read plus the window, which starts at 1024 packets. Your receiver writes each payload as soon as it is in order, so for it the limit is cum plus 1024.
+
+The receiver's view after seq 0 has been written and seq 2, 3 and 5 have arrived early:
+
+#+begin_example
+  seq      0      1      2      3      4      5     ...   1024  | 1025
+        written  ----   kept   kept   ----   kept         ----  | discarded
+                  ^                                             ^
+                cum=1                                      limit=1025
+#+end_example
+
+When seq 1 arrives, it is written, then seq 2 and 3 from the store, and cum becomes 4.
+
+A receiver that still drops early packets stops here in =fpt next 3=:
+
+#+begin_example
+3.1.1  FAIL  a packet that arrives early is kept  [testee: recv]
+  no ACK with cum=3 once seq=1 filled the gap within 200 ms, only ACKs with cum=2 txn=2
+  Your program should have: kept seq 2, which arrived before seq 1, and said cum=3 once seq 1 had
+                            arrived.
+  next: a packet that arrives ahead of a gap is stored, not dropped; once the gap is filled, cum
+        moves past the filled seq and every stored packet right after it (spec 6.1, 6.3)
+  ...
+  |      8.4 ms  you received  DATA      conn_id=5eed1234 seq=2 txn=1 +5 bytes
+  |      8.5 ms  you sent      ACK       conn_id=5eed1234 cum=1 limit=1025 ack_txn=1 ack_delay=1us nbits=0
+  |      8.5 ms  you received  DATA      conn_id=5eed1234 seq=1 txn=2 +5 bytes
+  |      8.6 ms  you sent      ACK       conn_id=5eed1234 cum=2 limit=1026 ack_txn=2 ack_delay=4us nbits=0
+#+end_example
+
+* What your program has to do now
+
+Every DATA packet still gets an ACK, discarded or not. A packet below cum, at or past the limit, or already held is discarded; cum doesn't move.
+
+Any other packet above cum is stored with its payload, its length (which may be 0), and whether it carries the FIN flag. An early FIN ends nothing yet.
+
+A packet whose seq equals cum is written, and cum moves past it. Then, while the next seq is stored, its payload is written, its place is freed, and cum moves again. Only then is the ACK built, so it reports the new cum. If a packet written in this run carries the FIN, the stream is complete and your receiver finishes as in chapter 2.2.
+
+The receiver has room for 1024 packets ahead of cum, each up to 1456 bytes, and the limit it announces moves with cum.
+
+* Where it lands in your code
+
+The handling of a seq above cum used to drop the packet; now it checks the limit and whether the packet is already held, and stores it. The handling of a seq equal to cum now continues with whatever is stored right after.
+
+The store is new. It lives as long as the connection and must be able to answer, for any seq between cum and the limit, whether that packet has arrived, and give back its payload and whether it ended the stream. How you organize it is up to you.
+
+If your ACK's limit has been cum plus 1024 since chapter 2.1, it needs no change.
+
+* The first step
+
+Case 3.1.1 checks only cum: after seq 0, the suite sends seq 2 and then seq 1, and the ACK for seq 1 must say cum=3. Keep the payload from the start, since 3.1.2 checks that it reaches stdout.
+
+* C you'll need
+
+*A fixed set of places for an endless counter.* seq grows without end, but never more than 1024 packets are held at once. The usual mapping is the remainder: place = number % size. A garage with 64 spaces can give ticket n the space n % 64, as long as no more than 64 tickets are open:
+
+#+begin_src c
+enum { SPACES = 64 };
+unsigned space_for(uint32_t ticket) { return ticket % SPACES; }
+#+end_src
+
+The trap: the packet at the limit is exactly 1024 past cum and lands in cum's place. Without the limit check it fills the place of the missing packet. Case 3.1.6 sends exactly that packet. With a power of two as the size, =%= and the wrap of a 32-bit seq agree. See [[file:../c-notes.org::#ring-index][C notes: a fixed set of places for an endless counter]].
+
+*Comparing with the limit.* Use distances, not =<=: =(uint32_t)(seq - cum)= must be smaller than =(uint32_t)(limit - cum)=. This keeps working when numbers wrap; see [[file:../c-notes.org::#unsigned-wraparound][C notes: numbers that wrap around]].
+
+*Large buffers.* 1024 places of 1456 bytes are about 1.5 MB. As a local array that overflows the stack. Make it =static=, or allocate it once with =calloc=, which also zeroes it. See [[https://en.cppreference.com/w/c/memory/calloc][calloc on cppreference.com]] and [[file:../c-notes.org::#large-buffers][C notes: large buffers]].
+
+Free reading: [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.4][RFC 9293, section 3.4: Sequence Numbers]], [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6][section 3.8.6: Managing the Window]], and [[https://beej.us/guide/bgnet/html/#recvman][Beej's Guide 9.18: recv(), recvfrom()]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =no ACK with cum=3 once seq=1 filled the gap within 200 ms, only ACKs with cum=2 txn=2= | The early packet is dropped, or cum moves by one only. | The handling of a seq above cum; the code that moves cum. |
+| =the testee's stdout is 10 bytes, expected 15 (the bytes that arrived are correct, but the rest is missing)= | cum moves past stored packets, but their payloads are never written. | The run that follows the packet that filled the gap. |
+| =the testee's stdout: the expected 15 bytes came back, followed by 5 bytes too many= | A second copy of a stored packet is stored and written twice. | The check whether a seq is already held. |
+| =testee 'recv' was killed by SIGSEGV= | The 1.5 MB store is a local array, or a place is computed outside the store. | Where the store is declared; the computation of a place. |
+| =cum went to 1026: the packet with seq=1025 was kept although the limit was 1025= | The limit isn't checked. | The limit check. |
+| =seq=1025 was never accepted, although the application had 3 s to read and move the limit= | The limit doesn't move with cum. | The code that fills the limit field and the check that uses it. |
+
+* Questions for when the group is green
+
+- What would the sender have to do if your receiver still dropped early packets? Count the packets for one loss in a window of 100.
+- What could go wrong if a receiver announced a limit further ahead than its store reaches?
+- Why does a packet at the limit still get an ACK, although it is discarded?
+- With room for 1024 packets, how much memory do 1000 connections need? Is there a cheaper design that behaves the same on the wire?

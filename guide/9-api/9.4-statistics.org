@@ -1,0 +1,118 @@
+#+title: 9.4 Sender with statistics: counting and timing
+#+startup: showall
+
+Your sender has measured round trips, losses, and resends since stage 4. This group makes seven of those numbers part of what it reports. Started with =--stats=, it sends its stream as always and, once everything is acknowledged, prints one line of statistics to stderr. The suite runs a 200 kB transfer over a 40 ms path that loses one transmission in nine, counts on its side, and compares. All cases test the sender started this way (=[testee: send_stats]=).
+
+|  Case | Title                                                                   |
+|-------+-------------------------------------------------------------------------|
+| 9.4.1 | at the end, a stats line goes to stderr                                 |
+| 9.4.2 | bytes_acked is the length of the stream                                 |
+| 9.4.3 | packets_sent and bytes_sent count every DATA packet, resends included   |
+| 9.4.4 | packets_retransmitted and packets_lost count the resends and the losses |
+| 9.4.5 | min_rtt_us matches the path                                             |
+| 9.4.6 | srtt_us matches the path                                                |
+
+The suite starts the program as =send_stats=: your sender with =--stats= before the host and the port. =fptest.example.toml= has the line.
+
+* What changes in the protocol, and why
+
+Nothing changes in the packets. A protocol in production needs to say how it is doing, so that you can find out later why a transfer was slow. The numbers are also the honest test of the measurements of stages 4 and 7: if your round-trip estimate is off, the statistics show it.
+
+The line starts with the word =stats= at the beginning of a line, followed by seven fields =name=value=, separated by spaces, in any order:
+
+#+begin_example
+stats bytes_sent=224800 bytes_acked=200000 packets_sent=189 packets_lost=21 packets_retransmitted=21 srtt_us=40513 min_rtt_us=40060
+#+end_example
+
+| Field                   | What it counts                                              |
+|-------------------------+-------------------------------------------------------------|
+| =bytes_sent=            | payload bytes of every DATA packet sent, resends included   |
+| =bytes_acked=           | payload bytes that ACKs have covered, each byte once        |
+| =packets_sent=          | DATA packets sent, first copies, resends, and the FIN alike |
+| =packets_lost=          | packets declared lost, by ACKs or by timeout                |
+| =packets_retransmitted= | DATA packets sent again                                     |
+| =srtt_us=               | the smoothed round-trip time, in microseconds               |
+| =min_rtt_us=            | the smallest round-trip sample, in microseconds             |
+
+The two times come from [[file:../../SPEC.org::*7.1 Round-trip time][SPEC 7.1]]. min_rtt is the smallest sample. srtt starts at the first sample and then moves an eighth of the way towards each new one: =srtt = 7/8 srtt + 1/8 sample=, as in TCP ([[https://www.rfc-editor.org/rfc/rfc6298.html#section-2][RFC 6298, section 2]]).
+
+Losses ([[file:../../SPEC.org::*7.2 Loss detected from acknowledgments][SPEC 7.2]], [[file:../../SPEC.org::*7.3 Loss detected by timeout][SPEC 7.3]]) and resends usually go together, but they are two counts: decisions, and packets on the wire. The suite checks packets_retransmitted exactly against the copies it saw, and packets_lost only against the transmissions it dropped, as a lower bound, because a sender may also declare a packet lost that was only late.
+
+The suite's log ends with what your sender reported:
+
+#+begin_example
+   345.3 ms                (the testee reports: bytes_sent=224800 bytes_acked=200000 packets_sent=189 packets_lost=21 packets_retransmitted=21 srtt_us=40513 min_rtt_us=40060)
+#+end_example
+
+A sender that doesn't print the line stops here:
+
+#+begin_example
+9.4.1  FAIL  at the end, a stats line goes to stderr  [testee: send_stats]
+  the testee printed no line starting with "stats " to stderr
+  Your program should have: printed a line to stderr that starts with "stats " and gives a number
+                            for each of the seven fields.
+  next: once everything is ACKed, print one line to stderr: the word stats, then bytes_sent=N,
+        bytes_acked=N, packets_sent=N, packets_lost=N, packets_retransmitted=N, srtt_us=N,
+        min_rtt_us=N, separated by spaces; at this step the numbers may still be 0 (spec 12)
+  ...
+  |    158.6 ms  you received  ACK       conn_id=5098ab5c cum=76 limit=1100 ack_txn=161 ack_delay=1us nbits=80 bitmap=ff7fbfbfbfbfbfbfbfb8
+  |    158.6 ms  you sent      DATA      conn_id=5098ab5c seq=150 txn=185 +1200 bytes
+#+end_example
+
+* What your program has to do now
+
+Started with =--stats=, the sender behaves exactly as without it, and just before it exits with status 0 it prints the line to stderr.
+
+The counters follow the table, in the order the cases check them:
+
+- bytes_acked ends up as the length of the stream, 200,000 bytes. A byte counts when an ACK first covers its packet, by cum or by the bitmap, never again.
+- packets_sent counts every DATA packet that left, the FIN and every resend included; bytes_sent adds up their payloads. Both must equal the suite's count exactly. PROBEs, ACKs, and SYNs don't count.
+- packets_retransmitted must equal the repeated packets the suite saw; packets_lost must be at least the transmissions the suite dropped.
+- On the suite's 40 ms path, min_rtt_us must be between 40,000 and 50,000 and srtt_us between 40,000 and 60,000.
+
+* Where it lands in your code
+
+Each count changes at one kind of event: a DATA packet leaving (packets and bytes sent), a resend (retransmitted), a packet declared lost by either rule (lost), an ACK covering a packet for the first time (bytes acked), and a round-trip sample (the two times, which you have had since stage 4). Make sure each event is counted wherever it happens, the FIN and every kind of resend included.
+
+At the end the sender's program needs the numbers, so the protocol code has to make them available to it; how is up to you. The program also has to accept the =--stats= argument.
+
+* The first step
+
+Case 9.4.1 only checks the form of the line; all numbers may still be 0. The values come one case at a time after it.
+
+* C you'll need
+
+*Printing 64-bit numbers.* For the fixed-width types of =<stdint.h>=, =<inttypes.h>= provides format macros: =PRIu64= for =uint64_t=, =PRIu32= for =uint32_t=.
+
+#+begin_src c
+#include <inttypes.h>
+#include <stdio.h>
+
+uint64_t steps = 12345678901;      /* a pedometer's lifetime count */
+fprintf(stderr, "walked steps=%" PRIu64 "\n", steps);
+#+end_src
+
+A mismatched specifier is undefined behaviour; =-Wall= (or =-Wformat=) points it out. Free reading: [[https://en.cppreference.com/w/c/io/fprintf][fprintf on cppreference.com]], [[https://en.cppreference.com/w/c/types/integer][fixed width integer types on cppreference.com]].
+
+*Units.* The =_us= fields expect microseconds. Convert once, where you print.
+
+*Integer smoothing.* Write =srtt + (sample - srtt) / 8= or =(7 * srtt + sample) / 8=. =7 / 8 * srtt= is always 0, because =7 / 8= is 0 in integers. With unsigned types, =sample - srtt= wraps when the sample is smaller; use a signed 64-bit difference. See [[file:../c-notes.org::#unsigned-wraparound][C notes: numbers that wrap around]].
+
+* Why it breaks
+
+| What the suite says                                           | Usual cause                                                             | Where to look                                            |
+|---------------------------------------------------------------+-------------------------------------------------------------------------+----------------------------------------------------------|
+| =the testee printed no line starting with "stats " to stderr= | The line isn't printed, goes to stdout, or doesn't start a line.        | The end of your sender's program.                        |
+| =bytes_acked is 224800, the suite counted 200000=             | Bytes are counted when sent, or again each time an ACK covers a packet. | Where an ACK covers a packet for the first time.         |
+| =packets_sent is 168, the suite counted 189=                  | Only first transmissions are counted.                                   | Where resends leave.                                     |
+| =bytes_sent is 227824, the suite counted 224800=              | The 16-byte header is counted with the payload.                         | Where bytes sent are counted.                            |
+| =packets_lost is 0, but the suite dropped 21 packets=         | Losses aren't counted, or only one of the two kinds is.                 | Where packets are declared lost, by ACKs and by timeout. |
+| =min_rtt_us is 0 on a path with a 40 ms round trip=           | The smallest sample starts at 0 and nothing is ever smaller.            | How the smallest sample starts.                          |
+| =srtt_us is 40 on a path with a 40 ms round trip=             | The value is kept in milliseconds.                                      | The unit of your round-trip times.                       |
+
+* Questions for when the group is green
+
+- When would packets_lost and packets_retransmitted differ, in either direction?
+- What would a counter that counts every covering ACK tell you instead of bytes_acked?
+- The path's round trip is exactly 40 ms, yet srtt is a little above it. Where does the extra time come from?
+- Which number would you look at first if a user reported a slow transfer?

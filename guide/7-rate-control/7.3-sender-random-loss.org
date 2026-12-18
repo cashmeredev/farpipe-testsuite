@@ -1,0 +1,103 @@
+#+title: 7.3 Sender: random loss isn't a signal
+#+startup: showall
+
+The link in this group loses packets that have nothing to do with how fast your sender sends: 2% and then 10% of all packets, at random, the way a radio link loses them. Your sender has to resend what is lost and keep its rate. All cases of the group test the sender, started without a rate (=[testee: send]=), on the 4 Mbit/s link with a 40 ms round trip.
+
+|  Case | Title                                      |
+|-------+--------------------------------------------|
+| 7.3.1 | 2% random loss costs about 2%              |
+| 7.3.2 | 10% random loss costs little more than 10% |
+
+* What changes in the protocol, and why
+
+[[file:../../SPEC.org::*12. Sending rate][SPEC 12]] says for both modes: "a loss means 'send this packet again' and nothing more. Loss doesn't change the rate." In the measuring mode this is a real design decision, and the opposite of what TCP traditionally does.
+
+Classic TCP congestion control, and QUIC's in [[https://www.rfc-editor.org/rfc/rfc9002.html#section-7][RFC 9002, section 7]], treats every loss as an overflowed queue: the sender halves its window and grows it again slowly. On a wired path that works. On a link that loses packets for other reasons, such as radio interference, it fails badly: a well-known rule of thumb caps such a sender at about the packet size divided by the round trip, times 1.22 over the square root of the loss rate. On this link that is about 2 Mbit/s at 2% loss and 0.9 Mbit/s at 10%, however fast the link is.
+
+A sender that measures the delivery rate doesn't need loss as a signal: sending too fast shows as a delivery rate that stops growing and a round trip that grows. A packet lost at random just lowers the delivery rate by its share. So the sender resends it, as [[file:../../SPEC.org::*7. Detecting loss][SPEC 7]] says, and carries on.
+
+#+begin_example
+ halving on every loss                 measuring, loss only resent
+ rate                                  rate
+  ^   /|  /|   /|                        ^ ___________________________
+  |  / | / |  / | /|                     |
+  | /  |/  | /  |/ |/                    |
+  |/                                     |
+  +-----------------> time               +-----------------> time
+     x   x    x   x  losses                  x   x    x   x  losses
+#+end_example
+
+The reference in cases 7.3.1 and 7.3.2:
+
+#+begin_example
+  5048.0 ms                (2.0-5.0 s: 3.80 Mbit/s through a 4 Mbit/s link (95%), median wait in the queue 3 ms, 31 packets dropped)
+  5049.7 ms                (2.0-5.0 s: 3.52 Mbit/s through a 4 Mbit/s link (88%), median wait in the queue 2 ms, 120 packets dropped)
+#+end_example
+
+A sender that lowers its rate a little on every loss can pass at 2% and fail at 10%:
+
+#+begin_example
+7.3.2  FAIL  10% random loss costs little more than 10%  [testee: send]
+  0.57 Mbit/s came through with 10% random loss, expected at least 2.6
+  Your program should have: kept its rate while 10% of the packets were lost at random, so that at
+                            least 2.6 Mbit/s came through between second 2 and 5.
+  next: a loss means "send this packet again" and nothing more: it doesn't lower the rate, because
+        on this link it says nothing about congestion (spec 12)
+  ...
+  |   4784.6 ms  you received  ACK       conn_id=daf7a741 cum=726 limit=1750 ack_txn=933 ack_delay=5us nbits=8 bitmap=80
+  |   4797.9 ms  you received  ACK       conn_id=daf7a741 cum=726 limit=1750 ack_txn=934 ack_delay=5us nbits=8 bitmap=c0
+#+end_example
+
+The two ACKs at the end arrive 13 ms apart, where a sender at the link's rate would see one every 2.5 ms.
+
+* What your program has to do now
+
+When your sender, started without a rate, declares a packet lost, it sends it again, ahead of new data and paced like any other packet. Nothing else changes: not the estimate, the factor on it, the phase from chapter 7.2, or the allowance for data in flight. This holds for losses found from ACKs and by timeout.
+
+With 2% random loss, at least 75% of the link's rate must come through between second 2 and 5; with 10%, at least 65%.
+
+* Where it lands in your code
+
+Look at everything your sender does when it declares a packet lost, both from the bitmap and when the retransmission timeout fires. In the measuring mode, a loss leads to a resend and nothing else. A lower rate, a smaller allowance for data in flight, a restarted start phase, or a reset estimate come from the loss-based way of thinking.
+
+With 10% loss, retransmissions are lost too. A sender that finds those only by the backed-off timeout waits for long stretches; finding them from the bitmap, as stage 4 requires, keeps the stretches short.
+
+A sample from the ACK of a retransmission can be too high when the first copy arrived after all. Ignoring samples that span less than the shortest round trip, as chapter 7.1 suggested, protects against that.
+
+* The first step
+
+Run case 7.3.1 and look at the summary line. If less comes through than at 0% loss by much more than 2%, find the place where your sender reacts to a loss and make it do nothing but resend.
+
+* C you'll need
+
+*Making a change switchable.* To compare two behaviors on the same link, an environment variable read once at startup does without a new command-line option:
+
+#+begin_src c
+/* a lamp program that can be told to print what it does */
+bool verbose = getenv("LAMP_VERBOSE") != NULL;
+#+end_src
+
+Run it as =LAMP_VERBOSE=1 ./lamp=, or put =env= and the variable in front of the command in your config. Remove such switches once you have decided.
+
+*Floating-point conversions.* Converting a =double= that is too large for the integer target type is undefined behavior in C, not a wraparound. Check that the value fits.
+
+Free reading: [[https://www.rfc-editor.org/rfc/rfc9002.html#section-7][RFC 9002, section 7: Congestion Control]], to see the loss-based way that this stage doesn't follow, and [[https://man7.org/linux/man-pages/man3/getenv.3.html][getenv(3)]].
+
+* Why it breaks
+
+| What the suite says                                                    | Usual cause                                                                                                             | Where to look                                             |
+|------------------------------------------------------------------------+-------------------------------------------------------------------------------------------------------------------------+-----------------------------------------------------------|
+| =1.10 Mbit/s came through with 2% random loss, expected at least 3.0=  | The rate or the data in flight is halved on every loss, the way loss-based congestion control does it.                  | What happens when a packet is declared lost.              |
+| =0.57 Mbit/s came through with 10% random loss, expected at least 2.6= | The rate is lowered a little on every loss; at 2% the losses are rare enough, at 10% they push it down.                 | What happens when a packet is declared lost.              |
+| =2.10 Mbit/s came through with 10% random loss, expected at least 2.6= | Lost retransmissions are found only by the timeout, which backs off and stalls the sender.                              | The loss detection from the bitmap.                       |
+| =1.80 Mbit/s came through with 2% random loss, expected at least 3.0=  | A timeout resets the estimate or restarts the start phase.                                                              | The code that runs when the retransmission timeout fires. |
+| =testee 'send' exited with status 1=                                   | The sender gives up after a packet has been lost several times.                                                         | Any limit on the number of retransmissions.               |
+| =testee 'send' was killed by SIGSEGV=                                  | A packet declared lost twice, or lost again after its retransmission, is handled as two packets or forgotten too early. | What your sender knows about packets in flight.           |
+
+The numbers in the first four rows differ from run to run; they show typical values.
+
+* Questions for when the group is green
+
+- If loss is no signal, what keeps two senders like yours from overloading a link they share?
+- A queue overflows and drops your packets. How does your sender notice that it is too fast, without looking at the losses?
+- At 10% loss, how often is a retransmission lost again? How often is a packet lost three times in a row?

@@ -1,0 +1,90 @@
+#+title: 2.5 Receiver: over a bad link
+#+startup: showall
+
+This group has a single case and no new rule. It sends the receiver from [[file:2.1-receiver-acknowledging-data.org][chapter 2.1]] and [[file:2.2-receiver-stream-and-fin.org][chapter 2.2]] 100 KiB over a link that loses, duplicates, and reorders packets. If your receiver follows the rules of those chapters in every combination, it passes. The case is slow: a few seconds when it passes. It tests the receiver (=[testee: recv]=).
+
+| Case  | Title                                                                  |
+|-------+------------------------------------------------------------------------|
+| 2.5.1 | 100 KiB arrives intact over a link that loses, duplicates, and reorders (slow) |
+
+* What changes in the protocol, and why
+
+Nothing in the protocol; only the link. UDP promises neither delivery nor order nor uniqueness: a datagram may vanish, arrive twice, or arrive after a later one. On loopback none of that happens by itself, so the suite does it on purpose. The earlier cases tested one situation at a time; this one mixes them over about 86 packets, and the rules of [[file:../../SPEC.org::*6.1 What the receiver does with a DATA packet][SPEC 6.1]], [[file:../../SPEC.org::*6.2 When an ACK is sent][SPEC 6.2]], and [[file:../../SPEC.org::*6.3 What the ACK says][SPEC 6.3]] have to hold every time.
+
+The suite plays a stop-and-wait sender. It sends 102400 bytes in packets of 1200, moves to the next seq once an ACK covers the current one, and resends with a new txn after 100 ms. Three faults follow fixed rules, so every run is the same:
+
+- the first copy of every seventh packet is lost (seq 3, 10, 17, ...);
+- every fifth packet arrives twice (seq 1, 6, 11, ...);
+- every eleventh packet is overtaken by the next one (seq 7 before seq 6, seq 18 before seq 17, ...).
+
+The FIN comes on seq 86. Then the suite waits for your receiver to exit with status 0 and compares stdout with what it sent.
+
+Part of a correct run, with seq 7 arriving before seq 6:
+
+#+begin_example
+   109.0 ms  you received  DATA      conn_id=5eed1234 seq=7 txn=7 +1200 bytes
+   109.0 ms  you received  DATA      conn_id=5eed1234 seq=6 txn=8 +1200 bytes
+   109.0 ms  you received  DATA      conn_id=5eed1234 seq=6 txn=9 +1200 bytes
+   109.1 ms  you sent      ACK       conn_id=5eed1234 cum=6 limit=1030 ack_txn=7 ack_delay=1us nbits=0
+   109.1 ms  you sent      ACK       conn_id=5eed1234 cum=7 limit=1031 ack_txn=8 ack_delay=25us nbits=0
+   109.1 ms  you received  DATA      conn_id=5eed1234 seq=7 txn=10 +1200 bytes
+#+end_example
+
+This receiver drops early packets: seq 7 gets an ACK with cum=6, and the suite sends it again once seq 6 is covered. A receiver that keeps seq 7 would answer seq 6 with cum=8; both are correct.
+
+A receiver that passes 2.1 and 2.2 can still fail here. This one writes an early packet to stdout at once:
+
+#+begin_example
+2.5.1  FAIL  100 KiB arrives intact over a link that loses, duplicates, and reorders  [testee: recv]
+  the testee's stdout is 112000 bytes, expected 102400 (and the bytes that arrived don't match
+    either)
+  Your program should have: ACKed every packet, written the 100 KiB to stdout exactly once and in
+                            order, and exited with status 0.
+  next: each payload goes to stdout exactly once, also when copies arrive twice or out of order
+        (spec 6.1)
+  ...
+#+end_example
+
+* What your program has to do now
+
+Exactly what it did before, in every combination. The packet the receiver was waiting for is written and moves cum. A duplicate, early or late, is not written and doesn't move cum. An early packet is dropped or kept, but not written yet. Every one gets an ACK with the first missing seq and the highest txn so far. When the packet that moves cum carries the FIN, the receiver flushes stdout and exits with status 0.
+
+A receiver that is slow to answer causes extra copies. That is harmless if every copy is handled correctly.
+
+* Where it lands in your code
+
+Nowhere new. If this case fails while 2.1 and 2.2 pass, the cause is almost always in how your receiver judges the seq of a DATA packet, in a combination the earlier cases didn't try: a duplicate of an early packet, an early packet with a payload, a second FIN after the stream is complete. Walk through the three faults and ask, for each, what your receiver writes to stdout and what cum its ACK reports.
+
+* The first step
+
+Run =fpt next 2.5= and read the first line of the failure. If it names stdout, compare the length with 102400: more means something is written twice or too early, less means something is never written or never flushed. If it names a seq that was never ACKed, look at the log around that seq.
+
+* C you'll need
+
+Nothing new in C. Two habits help.
+
+*Tracing to stderr.* A line on stderr for every packet your receiver accepts, drops, or writes makes the run readable. =fpt next= shows the last 15 lines of stderr below the log, =fpt next -v= all of it. stderr is not compared; stdout is.
+
+#+begin_src c
+fprintf(stderr, "station %u: reading %d dropped (out of range)\n", station, value);
+#+end_src
+
+*The full log.* =fpt next 2.5 -v= prints every log line; =grep 'seq=17 '= follows one packet through the run.
+
+Free reading: [[https://beej.us/guide/bgnet/html/#two-types-of-internet-sockets][Beej's Guide 2.1: Two Types of Internet Sockets]] on what UDP does and doesn't promise.
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =DATA seq=7 was sent repeatedly for 3 s and never ACKed= (any seq) | The receiver got stuck after a reordered, duplicated, or lost packet: it stopped answering, or cum stopped moving. | How the seq is judged, for the situation at that seq. |
+| =the testee's stdout is 112000 bytes, expected 102400 (and the bytes that arrived don't match either)= | Early packets or duplicates are written to stdout. | Where the payload is written: only where cum moves. |
+| =the testee's stdout doesn't match what was sent, starting at byte 7200= | Packets are written in arrival order: byte 7200 is where seq 6 belongs, and seq 7 arrived before it. | Where the payload is written. |
+| =the testee is still running 5 s after its stream was complete and ACKed= | The end is missed when the FIN arrives as a duplicate or after a resend. | Where the FIN is noticed. |
+| =testee 'recv' was killed by SIGSEGV= | An index or length goes out of bounds when packets arrive in an unusual order. | Build with =-fsanitize=address,undefined=, set =testee-memory-mb = 0= in =fptest.toml=, run again, and read stderr. |
+
+* Questions for when the group is green
+
+- Dropping early packets or keeping them: what does each choice cost the sender on a link that reorders often?
+- What would happen to this case if your receiver delayed every ACK by 150 ms?
+- What could a random pattern of faults find that a fixed one can't, and what would it cost?

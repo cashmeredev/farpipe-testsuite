@@ -1,0 +1,111 @@
+#+title: 1.2 Sender: opening a connection
+#+startup: showall
+
+This group builds the side that sends the SYN your receiver from [[file:1.1-receiver-accepting-a-connection.org][chapter 1.1]] waits for: your sender opens the connection, waits for the answer, and sends its SYN again as long as no answer comes. The suite starts it with a host and a port and plays the server. All cases test the sender (=[testee: send]=). Case 1.2.15 takes about 10 seconds and is marked slow; =fpt next --skip-slow= leaves it out.
+
+| Case   | Title                                                          |
+|--------+----------------------------------------------------------------|
+| 1.2.1  | the first packet is a clean SYN                                |
+| 1.2.2  | every connection gets a fresh random conn_id                   |
+| 1.2.3  | with no answer yet, the testee waits instead of exiting        |
+| 1.2.4  | the SYNACK gets read                                           |
+| 1.2.5  | an unanswered SYN is sent again                                |
+| 1.2.6  | no more SYNs after the SYNACK                                  |
+| 1.2.7  | a resent SYN is identical and comes from the same port         |
+| 1.2.8  | the first retry comes after 250 ms                             |
+| 1.2.9  | the SYN retry interval doubles: 250, 500, 1000 ms              |
+| 1.2.10 | a late SYNACK still completes the handshake                    |
+| 1.2.11 | a SYNACK with the wrong conn_id is ignored                     |
+| 1.2.12 | a malformed SYNACK is ignored                                  |
+| 1.2.13 | an ACK with the right conn_id also completes the handshake     |
+| 1.2.14 | a closed port isn't fatal: the SYN is resent                   |
+| 1.2.15 | with no answer, the testee gives up after 10 s (slow)          |
+
+* What changes in the protocol, and why
+
+The client picks a random 32-bit conn_id and sends a SYN carrying it, a bare 16-byte header with type 1 ([[file:../../SPEC.org::*4.1 Handshake][SPEC 4.1]]). The ID comes from a source of randomness, not from the clock: two senders started in the same second must not share a connection.
+
+Then the client waits. Either the SYN or the SYNACK may get lost, and nothing tells the client which. All it can do is wait a while and send the same SYN again ([[file:../../SPEC.org::*4.2 The client waits for an answer][SPEC 4.2]]), identical byte for byte and from the same socket: the server may have answered the first one already, to the port it came from.
+
+farpipe starts with 250 ms and doubles the wait after each retry, up to 8 s. When no answer has come 10 s after the first SYN, the client gives up and reports an error.
+
+The handshake is complete when a SYNACK with the client's conn_id arrives. A DATA or ACK packet with that conn_id counts as well, because the SYNACK may have been lost while the server is already talking. Anything else, including what [[file:../../SPEC.org::*2.1 Packets to ignore][SPEC 2.1]] says to ignore, is no answer. After the handshake, no more SYNs.
+
+If nothing listens on the server's port yet, a connected UDP socket reports =ECONNREFUSED= on a later call. That only means nobody was there a moment ago; the client keeps resending.
+
+#+begin_example
+ time      your sender                              the suite (server)
+     0 ms  SYN conn_id=6dd998f1  ------------>      (no answer)
+   250 ms  SYN, the same 16 bytes  -------->        (no answer)
+   750 ms  SYN  ------------------------------>
+           <------------------------------------    SYNACK conn_id=6dd998f1
+           handshake complete: no more SYNs
+
+ with no answer at all:
+     0, 250, 750, 1750, 3750, 7750 ms   SYN
+                            10000 ms    give up, exit with a nonzero status
+#+end_example
+
+The cases ask for reading what arrives (1.2.4) before resending and timing, so a sender that only sends and sleeps stops early.
+
+What =fpt next 1.2= prints for a sender whose first SYN is 20 bytes long:
+
+#+begin_example
+1.2.1  FAIL  the first packet is a clean SYN  [testee: send]
+  the SYN is 20 bytes long, expected exactly 16
+  Your program should have: sent a SYN within 1 s of starting: 16 bytes, version 1, and 0 in flags,
+                            reserved, seq, and txn.
+  next: right after starting, send a SYN (type 1) over UDP to the host and port given on the command
+        line: 16 bytes, version 1, a conn_id, and 0 in flags, reserved, seq, and txn (spec 2, 4.1)
+  ...
+  |      0.1 ms                (starting testee: ./build/fp_send 127.0.0.1 60653)
+  |      4.8 ms  you sent      SYN       conn_id=65f9ff37 +4 bytes
+#+end_example
+
+* What your program has to do now
+
+Your sender takes a host and a port from its command line. Right after starting, it chooses a random conn_id, once, and sends a SYN there: 16 bytes, version 1, type 1, the conn_id, zeros elsewhere.
+
+Then it doesn't exit. It reads from its socket, but never waits past the moment the next SYN is due. When that moment comes without an answer, it sends the same 16 bytes again from the same socket, and the next gap is twice as long: 250 ms, 500 ms, 1 s, up to 8 s. =ECONNREFUSED= changes nothing.
+
+What arrives is checked the way your receiver checks packets: too short, a version other than 1, or a foreign conn_id is ignored, and the resending goes on. A SYNACK, DATA, or ACK with its own conn_id completes the handshake, and the SYNs stop. Exiting with status 0 after that is fine for now.
+
+If no answer has come 10 s after the first SYN, the sender exits with a nonzero status.
+
+* Where it lands in your code
+
+The code from chapter 1.1 that turns header fields into bytes builds the SYN; the code that reads a header, with your receiver's checks for length and version, reads the answer. The conn_id is chosen once, before the first SYN, and never changes.
+
+The new part is waiting for a datagram with a limit: the time left until the next SYN is due or until it is time to give up, whichever comes first, followed by either reading what arrived or sending the next SYN. Every later stage builds on this kind of wait.
+
+* The first step
+
+Run =fpt next 1.2=. It stops at 1.2.1, which only needs your sender to send one correct SYN to the host and port on its command line within a second of starting.
+
+* C you'll need
+
+*A random conn_id.* =getrandom= fills a buffer with random bytes from the kernel; four make a conn_id, and their byte order doesn't matter as long as every SYN carries the same four. =rand= seeded with =time= repeats within a second. See [[https://man7.org/linux/man-pages/man2/getrandom.2.html][getrandom(2)]].
+
+*Waiting with a limit.* =recv= on its own waits as long as it takes. To wait at most until a moment, ask =poll= first with the time left: 0 means the time is up, 1 means a =recv= returns at once. Compute the time left from a stored deadline each time, using =clock_gettime= with =CLOCK_MONOTONIC=. See [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]], [[https://beej.us/guide/bgnet/html/#blocking][Beej's Guide 7.1: Blocking]], [[https://beej.us/guide/bgnet/html/#poll][Beej's Guide 7.2: poll(), synchronous I/O multiplexing]], [[https://beej.us/guide/bgnet/html/#pollman][Beej's Guide 9.17: poll()]], and [[https://man7.org/linux/man-pages/man3/clock_gettime.3.html][clock_gettime(3)]].
+
+*connect on a UDP socket.* It sends nothing; it fixes the peer's address and makes the kernel report ICMP "port unreachable" as =ECONNREFUSED=. An unconnected socket never sees those errors, which is also fine. See [[https://beej.us/guide/bgnet/html/#connect][Beej's Guide 5.4: connect()]] and [[https://beej.us/guide/bgnet/html/#sendtorecv][Beej's Guide 5.8: sendto() and recvfrom()]].
+
+*Exit status.* Giving up is a failure and ends with a nonzero status. See [[file:../c-notes.org::#exit-status][C notes: exit status]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =three connections used these conn_ids: 6b22a154, 6b22a154, 6b22a154= | The conn_id comes from the clock or an unseeded generator. | Where the conn_id is chosen. |
+| =the SYNACK is still unread in the testee's socket 500 ms after it arrived (832 bytes waiting in the socket's receive queue)= | The sender sleeps between SYNs and never reads from its socket. | Whether the sender reads while it waits. |
+| =no second SYN (the suite hadn't answered the first) within 1500 ms= | The sender waits in =recv= without a time limit. | The wait for an answer. |
+| =the gaps were 250, 250, 250 ms, and 250 ms falls outside 400-800 ms= | The wait never doubles. | Where the next SYN's time is set after a resend. |
+| =no resent SYN after a SYNACK with the wrong conn_id within 800 ms= | Any answer completes the handshake. | The checks on what arrives. |
+| =the testee exited with status 1 while the port was still closed= | =ECONNREFUSED= is treated as fatal. | The error handling around send and receive. |
+
+* Questions for when the group is green
+
+- What would go wrong if the limit of each wait were always 250 ms?
+- Why does the wait between SYNs grow instead of staying the same? Who benefits?
+- What states does your sender pass through, and what moves it from one to the next?
+- The handshake also completes on an ACK. What situation is that for?

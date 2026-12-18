@@ -1,0 +1,111 @@
+#+title: 9.5 Fixed-rate sender: a long fat path
+#+startup: showall
+
+The last group sends your fixed-rate sender across a path that is fast and long: 10 Mbit/s, with a 1.5 s round trip. It holds more than 1024 packets at once, more than the starting window, so your sender has to get the receiver's window to grow and keep more than 1024 unacknowledged packets. Both cases are slow, about 4 and 14 seconds. They test the sender started with a rate (=[testee: send_fixed]=).
+
+|  Case | Title                                                |
+|-------+------------------------------------------------------|
+| 9.5.1 | more than 1024 packets get into flight (slow)        |
+| 9.5.2 | a long fat path is filled at 9 Mbit/s or more (slow) |
+
+* What changes in the protocol, and why
+
+A sender keeps a path busy only with enough data in flight to cover a whole round trip: the bandwidth-delay product. At 10 Mbit/s and 1.5 s that is 1.875 MB, about 1540 full packets. Such paths are called "long fat networks"; TCP met the same problem ([[https://www.rfc-editor.org/rfc/rfc7323.html#section-1.1][RFC 7323, section 1.1]]).
+
+Two things have capped the packets in flight at 1024 so far. The first is the receiver's window, which starts at 1024 packets ([[file:../../SPEC.org::*8. Flow control][SPEC 8]]). The remedy is built in since stage 5: a sender that sends the last packet the limit allows while it has more to send marks it LIMITED, and a receiver whose application keeps up doubles its window. The suite's receiver does exactly that.
+
+The second cap may be in your sender: whatever it keeps about packets in flight, the packets themselves and anything per transmission such as send times, may have been sized for 1024 when the window couldn't be larger. With room for 1024, the sender can't have more in flight, whatever the receiver allows. 1024 packets per 1.5 s is 6.5 Mbit/s, exactly what a sender stuck there reaches.
+
+The window can grow to 131072 packets, about 190 MB, so storage that grows with it is the usual answer; any size that holds what this path needs passes.
+
+#+begin_example
+ time       your sender                               the suite (ACKs take 1.5 s to arrive)
+    0 s     DATA seq=0 .. seq=1023, paced at 10 Mbit/s
+ ~1.2 s     DATA seq=1023 flags=LIMITED   ------->    sees LIMITED: window 1024 -> 2048
+            (limit reached: wait)
+ ~2.7 s                                   <-------    ACK cum=1024 limit=3072
+            DATA seq=1024 ..   more than 1024 packets now in flight
+#+end_example
+
+Part of a correct run of case 9.5.1. txn runs ahead of seq because the first 200 ms timeout resends packets before their ACKs can arrive; that is expected.
+
+#+begin_example
+  2718.1 ms  you sent      DATA      conn_id=6c81d6d6 seq=1023 txn=1231 flags=LIMITED +1200 bytes
+     ...
+  4218.1 ms  you received  ACK       conn_id=6c81d6d6 cum=1024 limit=3072 ack_txn=1231 ack_delay=3us nbits=0
+     ...
+  4317.8 ms  you sent      DATA      conn_id=6c81d6d6 seq=2048 txn=2668 +1200 bytes
+  4317.8 ms                (at most 1025 packets were sent beyond the cum the testee knew, the suite's window is 2048 packets)
+#+end_example
+
+A sender that keeps at most 1024 packets in flight stops here:
+
+#+begin_example
+9.5.1  FAIL  more than 1024 packets get into flight  [testee: send_fixed]
+  in 8 s the testee never had more than 1024 packets in flight on a path with a 1.5 s round trip
+  Your program should have: sent more than 1024 packets past the last cum it had heard of, on a path
+                            with a 1.5 s round trip.
+  next: on a path whose round trip holds more than 1024 packets, more than 1024 packets have to be
+        in flight: mark the last packet the limit allows as LIMITED so the receiver doubles its
+        window, and keep room for more than 1024 packets that aren't ACKed yet (spec 8)
+  ...
+  |   5143.3 ms  you sent      DATA      conn_id=41039c03 seq=2368 txn=2987 +1200 bytes
+  |   5144.2 ms  you received  ACK       conn_id=41039c03 cum=1346 limit=2370 ack_txn=1964 ack_delay=3us nbits=0
+  |   5144.2 ms  you sent      DATA      conn_id=41039c03 seq=2369 txn=2988 +1200 bytes
+#+end_example
+
+* What your program has to do now
+
+Your sender sends at its fixed rate, as in stage 6, and stays below the peer's limit, as in stage 5.
+
+The packet whose seq is one below the limit, sent while there is more to send, carries the LIMITED flag. The suite then doubles its window, and the next ACKs announce a limit further ahead.
+
+The sender follows the new limit. It keeps every packet it has sent until an ACK covers it, also beyond 1024, and resends, loss detection, and round-trip samples keep working there.
+
+In 9.5.1 the sender must send a packet more than 1024 seqs beyond the cum it knew, within 8 s. In 9.5.2 new data must arrive at 9 Mbit/s or more between second 6 and 12, which takes about 1500 packets in flight.
+
+* Where it lands in your code
+
+Look for anything in your sender whose capacity was chosen when the window couldn't exceed 1024: the packets kept until they are acknowledged, and what the round-trip samples need from each transmission. Each needs room for what the limit can grow to, or a way to grow.
+
+Round-trip samples deserve a second look: txn grows with every resend too, so it runs ahead of seq, by 600 already in the first seconds here. Every transmission whose ACK may still come has to be covered.
+
+The LIMITED flag has been part of sending since stage 5; if those cases pass, it is probably right.
+
+* The first step
+
+Case 9.5.1 only checks that more than 1024 packets get into flight once. If it fails, find the first thing in your sender that can't hold a 1025th packet in flight. =fpt next --skip-slow= leaves both cases out while you work on others; =fpt next 9.5= runs them alone.
+
+* C you'll need
+
+*Growing an array.* =realloc= returns a larger block with the old contents at its start, or =NULL= when there is no memory, leaving the old block valid. Assign to a temporary first: =p = realloc(p, n)= loses the old block on failure. Pointers into the old block are invalid after a successful =realloc=.
+
+#+begin_src c
+/* a list of temperature readings that grows by doubling */
+double *bigger = realloc(readings, 2 * capacity * sizeof *readings);
+if (bigger == NULL) { perror("realloc"); return -1; }
+readings = bigger;
+capacity *= 2;
+#+end_src
+
+Free reading: [[https://en.cppreference.com/w/c/memory/realloc][realloc on cppreference.com]] and [[file:../c-notes.org::#growing-memory][C notes: memory that grows]].
+
+*Rings that grow.* If an element's place in an array is its number modulo the capacity, growing takes more than =realloc=: with a new capacity the same numbers map to other places, so each element in use has to move. With a power of two as the capacity, the place is =number & (capacity - 1)=, and doubling keeps that. See [[file:../c-notes.org::#unsigned-wraparound][C notes: numbers that wrap around]].
+
+*Checking memory.* =valgrind= or =-fsanitize=address= finds use-after-free bugs; see [[https://valgrind.org/docs/manual/quick-start.html][the Valgrind Quick Start Guide]].
+
+* Why it breaks
+
+| What the suite says                                                                                                           | Usual cause                                                                                                  | Where to look                                                         |
+|-------------------------------------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------+-----------------------------------------------------------------------|
+| =in 8 s the testee never had more than 1024 packets in flight on a path with a 1.5 s round trip=                              | Room for only 1024 packets in flight, or LIMITED is never set so the limit never moves more than 1024 ahead. | Everything in the sender with a fixed capacity; where LIMITED is set. |
+| =new data arrived at 6.52 Mbit/s on a path with a 1.5 s round trip, expected at least 9 of the 10 Mbit/s=                     | The same cap: 1024 packets per 1.5 s is 6.5 Mbit/s.                                                          | The same places.                                                      |
+| =new data arrived at 4.10 Mbit/s on a path with a 1.5 s round trip, expected at least 9 of the 10 Mbit/s= (the number varies) | Resends crowd out new data, for example because the timeout never adapts to 1.5 s.                           | The round-trip measurement and the timeout of stage 4.                |
+| =seq=1100 was resent with a different payload (1200 bytes the first time, 0 bytes in txn=1420)= (the numbers vary)            | After growing, packets in flight weren't moved to their new places, so a resend finds the wrong data.        | The code that grows the storage.                                      |
+| =testee 'send_fixed' was killed by SIGSEGV=                                                                                   | A pointer into the old block is used after it was reallocated, or a place is computed with the old capacity. | The code that grows the storage.                                      |
+
+* Questions for when the group is green
+
+- Running out of room because the program queued a lot of data, and running out because the path holds that much: which is a reason to grow?
+- Why may the receiver double its window only when the sender says it is held back? What would it risk by doubling on its own?
+- Write one more small program on your protocol code that the suite never asked for, a file transfer with a progress display for example. Where does the interface get in your way?

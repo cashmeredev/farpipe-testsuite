@@ -1,0 +1,90 @@
+#+title: 2.6 Sender: over a bad link
+#+startup: showall
+
+The counterpart of [[file:2.5-receiver-bad-link.org][chapter 2.5]]: your sender from [[file:2.3-sender-stream-and-fin.org][chapter 2.3]] and [[file:2.4-sender-resending.org][chapter 2.4]] sends 100 KiB over a bad link. Each case damages the traffic in one way: DATA packets get lost, ACKs get lost, or ACKs arrive twice and out of order. No new rule; the rules you have must hold over a whole transfer. All three cases are slow, and each gives up after 5 seconds in which your sender sends nothing. They test the sender (=[testee: send]=).
+
+|  Case | Title                                                             |
+|-------+-------------------------------------------------------------------|
+| 2.6.1 | 100 KiB gets through when one DATA packet in seven is lost (slow) |
+| 2.6.2 | 100 KiB gets through when every fifth ACK is lost (slow)          |
+| 2.6.3 | repeated and outdated ACKs do no harm (slow)                      |
+
+* What changes in the protocol, and why
+
+Nothing in the protocol; the link gets worse. Each case targets one way a sender can be misled.
+
+In 2.6.1 the suite treats every seventh transmission as lost: txn 3, 10, 17, and so on. A resent packet has a new txn, so its copy gets through, but only if the sender keeps resending at every point of the stream, not just at the beginning. The stream must be complete within 60 seconds.
+
+In 2.6.2 every DATA packet arrives, but every fifth ACK is dropped. To the sender a lost ACK looks like a lost packet: it resends, the receiver ACKs the duplicate, and that ACK covers the packet. This is why chapter 2.1 insisted that duplicates get an ACK. The limit is again 60 seconds.
+
+In 2.6.3 nothing is lost, but every ACK arrives twice, followed by a copy of the ACK before it. Once your sender is at seq 5, it receives cum=5 (the repeat) and cum=4 (the outdated one). Neither covers seq 5, and neither may change anything: the sender's position in the stream only moves forward ([[file:../../SPEC.org::*5. Sending data][SPEC 5]]). The limit is 30 seconds.
+
+2.6.3 in the log: after seq 1 is covered, the sender receives cum=2 twice and then the outdated cum=1, and simply goes on with seq 2:
+
+#+begin_example
+     3.2 ms  you sent      DATA      conn_id=1c0dca57 seq=1 txn=1 +1200 bytes
+     3.2 ms  you received  ACK       conn_id=1c0dca57 cum=2 limit=1026 ack_txn=1 ack_delay=3us nbits=0
+     3.3 ms  you received  ACK       conn_id=1c0dca57 cum=2 limit=1026 ack_txn=1 ack_delay=3us nbits=0
+     3.3 ms  you received  ACK       conn_id=1c0dca57 cum=1 limit=1025 ack_txn=0 ack_delay=13us nbits=0
+     3.3 ms  you sent      DATA      conn_id=1c0dca57 seq=2 txn=2 +1200 bytes
+#+end_example
+
+A sender that resends only at the start of the stream fails 2.6.1:
+
+#+begin_example
+2.6.1  FAIL  100 KiB gets through when one DATA packet in seven is lost  [testee: send]
+  the stream isn't complete (the testee has sent nothing for 5 s): 3 packets in order, no FIN yet
+  Your program should have: resent every lost packet until it was ACKed, delivering all 100 KiB
+                            within 60 s, and exited with status 0.
+  next: every lost packet is resent until an ACK covers it, however far into the stream it is (spec
+        7.3)
+  ...
+  |      2.9 ms  you received  ACK       conn_id=e590aeca cum=3 limit=1027 ack_txn=2 ack_delay=3us nbits=0
+  |      3.0 ms  you sent      DATA      conn_id=e590aeca seq=3 txn=3 +1200 bytes
+  |      3.0 ms                (the suite treats seq=3 txn=3 as lost)
+#+end_example
+
+* What your program has to do now
+
+The same as at the end of chapter 2.4, for every packet of a long stream, the FIN included. Each transmission makes the packet due again 200 ms later; if that moment passes before an ACK covers it, the sender resends it with the same seq and payload and the next txn. Only an ACK whose cum is past the packet in flight moves the sender on. A repeated or older ACK changes nothing: not the position in the stream, not the packet in flight, and not when it is due. When an ACK covers the FIN, the sender exits with status 0.
+
+SPEC 5 adds a rule for the other direction: an ACK for something never sent (cum past the next seq the sender would send, or a txn not before the next txn it would use) is ignored too. No case in this stage sends one, but it costs one comparison.
+
+* Where it lands in your code
+
+Nowhere new. If 2.4 passes and this group fails, look at what your sender does after it reads an ACK, and whether that moves the moment of the next resend. The interesting situations are a repeat of the ACK that just moved you on, an older ACK after a newer one, and a resend whose ACK was lost while the packet itself arrived.
+
+* The first step
+
+Run =fpt next 2.6=. The first line of the failure says how far the stream got and whether your sender went quiet; the end of the log shows the last packets before the stop.
+
+* C you'll need
+
+*Comparing positions in the stream.* "cum is past seq" compares two 32-bit sequence numbers. The suite never gets near the end of the 32-bit range, so a plain comparison passes. The protocol defines the order by the difference of the two numbers, so it keeps working when they wrap around after 4294967295 ([[file:../../SPEC.org::*1. Overview][SPEC 1]]). Test it yourself with values on both sides of the wrap, such as =0xfffffffe= and =2=. [[file:../c-notes.org::#unsigned-wraparound][C notes: numbers that wrap around]] explains it on ticket numbers:
+
+#+begin_src c
+uint32_t ahead = b - a;                  /* steps forward from a to b, modulo 2^32 */
+bool b_is_later = ahead != 0 && ahead < 0x80000000u;
+#+end_src
+
+*Deadlines that stay put.* A wait whose timeout is a fixed value instead of the time left until a stored moment restarts the clock with every incoming datagram; a stream of repeated ACKs can then delay a resend indefinitely. [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]].
+
+Free reading: [[https://beej.us/guide/bgnet/html/#two-types-of-internet-sockets][Beej's Guide 2.1: Two Types of Internet Sockets]] and [[https://beej.us/guide/bgnet/html/#poll][Beej's Guide 7.2: poll(), synchronous I/O multiplexing]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =the stream isn't complete (the testee has sent nothing for 5 s): 3 packets in order, no FIN yet= | The sender stops resending after the first packets. | Where a new packet's resend time is set. |
+| =the stream isn't complete (the testee has sent nothing for 5 s): 5 packets in order, no FIN yet= (in 2.6.2) | After a lost ACK, the sender waits for it forever instead of resending. | The wait for an ACK and what follows it. |
+| =seq=5 was resent with a different payload (1200 bytes the first time, 1200 bytes in txn=7)= | An old ACK moved the sender back, or the packet's bytes were overwritten before it was covered. | What an ACK changes; where the payload of the packet in flight is kept. |
+| =the stream isn't complete (after 30 s): seq jumps from 4 to 6= (in 2.6.3) | The sender moved on after an ACK that didn't cover the packet in flight, such as a repeat. | The comparison of cum with the packet in flight. |
+| =the stream isn't complete (after 60 s): 41 packets in order, no FIN yet= | Resending works but far too slowly, for example after seconds instead of 200 ms. | The timeout. |
+
+The numbers in these messages vary with the run; the shape of the message tells you the situation.
+
+* Questions for when the group is green
+
+- In 2.6.2, the receiver had every packet, yet your sender resent some. Could a sender tell a lost ACK from a lost packet? What would it need?
+- How much of 2.6.1's run time was spent waiting for timeouts, and what would a sender with many packets in flight do differently?
+- The ACK for the FIN is lost and the receiver has already exited. What happens?

@@ -1,0 +1,100 @@
+#+title: 5.3 Sender: the LIMITED flag
+#+startup: showall
+
+A sender that stops at the limit, as yours does since [[file:5.2-sender-staying-below-the-limit.org][chapter 5.2]], waits for the receiver to move it. This group adds the sender's way of saying "I could go faster if you let me": a flag on the last packet the limit allows. The receiver's answer to it, a larger window, comes in [[file:5.4-receiver-growing-the-window.org][chapter 5.4]]. All cases of the group test the sender (=[testee: send]=).
+
+| Case  | Title                                                    |
+|-------+----------------------------------------------------------|
+| 5.3.1 | the last packet the limit allows is marked LIMITED       |
+| 5.3.2 | no LIMITED flag when nothing is waiting behind the packet |
+
+* What changes in the protocol, and why
+
+The receiver's window starts at 1024 packets. On a fast path with a long round trip that is not enough: by the time the ACK that moves the limit comes back, the sender has long reached it and sits idle. The receiver could simply start with a huge window, but then every receiver would have to set aside memory for it, whether its sender needs it or not. farpipe lets the window start small and grow on demand, and the demand comes from the sender.
+
+The header has a flags byte, and the second bit, value 2, is =LIMITED= ([[file:../../SPEC.org::*2. Packet header][SPEC 2]]). The rule for setting it is in [[file:../../SPEC.org::*8. Flow control][SPEC 8]]: a sender that sends the last packet the limit allows, the one with =seq + 1 = limit=, while it still has more to send, sets LIMITED on that packet. Both conditions are needed. A packet below the last one doesn't say anything about the limit yet. And a sender that has nothing more to send isn't held back, even if its last packet happens to land right at the limit; a larger window would do it no good.
+
+"More to send" includes the FIN. Every packet of the stream except the FIN is followed by at least one more packet, the FIN itself. The FIN is followed by nothing.
+
+#+begin_example
+  limit = 1024, stream of 1100 packets plus FIN
+
+  seq   ...  1021  1022  1023 | 1024  1025  ...  1100(FIN)
+  flags       -     -   LIMITED|  (must wait: not before the limit)
+                                ^ limit
+
+  limit = 1024, stream of 1023 packets plus FIN
+
+  seq   ...  1021  1022  1023(FIN) |
+  flags       -     -     FIN       |   nothing waits behind it: no LIMITED
+                                    ^ limit
+#+end_example
+
+In a correct run of case 5.3.1 the flag shows up in the log like any other flag:
+
+#+begin_example
+    36.3 ms  you sent      DATA      conn_id=8d29ab1c seq=1022 txn=1022 +1200 bytes
+    36.3 ms  you received  ACK       conn_id=8d29ab1c cum=1023 limit=1024 ack_txn=1022 ack_delay=2us nbits=0
+    36.3 ms  you sent      DATA      conn_id=8d29ab1c seq=1023 txn=1023 flags=LIMITED +1200 bytes
+    36.3 ms  you received  ACK       conn_id=8d29ab1c cum=1024 limit=1024 ack_txn=1023 ack_delay=2us nbits=0
+#+end_example
+
+A sender that never sets it stops at 5.3.1:
+
+#+begin_example
+5.3.1  FAIL  the last packet the limit allows is marked LIMITED  [testee: send]
+  no packet carries the LIMITED flag, expected it on seq 1023
+  Your program should have: set the LIMITED flag on seq 1023, the last packet below limit=1024 with
+                            more data waiting, and on no other packet.
+  next: when a packet is the last one the limit allows (seq + 1 = limit) and more is waiting to be
+        sent, set the LIMITED flag (value 2) on it; on every other packet that flag stays off (spec
+        2, 8)
+  ...
+  |     37.4 ms  you sent      DATA      conn_id=595894c6 seq=1022 txn=1022 +1200 bytes
+  |     37.5 ms  you received  ACK       conn_id=595894c6 cum=1023 limit=1024 ack_txn=1022 ack_delay=2us nbits=0
+  |     37.5 ms  you sent      DATA      conn_id=595894c6 seq=1023 txn=1023 +1200 bytes
+  |     37.5 ms  you received  ACK       conn_id=595894c6 cum=1024 limit=1024 ack_txn=1023 ack_delay=2us nbits=0
+#+end_example
+
+* What your program has to do now
+
+When your sender builds a new DATA packet, it decides on the LIMITED flag along with the other flags. The flag goes on when the packet's seq plus one equals the current limit and the packet is not the FIN. On every other packet it stays off.
+
+Case 5.3.1 uses the setup of 5.2.1: 1100 packets to send, limit held at 1024. Seq 1023 must carry LIMITED, and no other packet may. Case 5.3.2 sends a stream of exactly 1023 full packets, so the FIN lands on seq 1023, right at the limit; no packet may carry the flag. The FIN flag and the LIMITED flag are independent bits, so a packet could in principle carry both; by the rule above, the FIN never needs LIMITED.
+
+* Where it lands in your code
+
+The code that builds the header of a DATA packet already sets the FIN flag when the packet ends the stream. The LIMITED flag is decided in the same place, from two things that the sending code knows at that moment: the seq of the packet it is building and the limit the last ACKs announced.
+
+To know whether more is waiting, your sender has to know, when it builds the packet, whether this packet ends the stream. If it learns about the end of stdin only later, check when the end of the stream is known relative to the moment the flags are decided.
+
+* The first step
+
+Case 5.3.1 needs the flag on the packet whose seq is one below the limit, as long as it isn't the FIN. Set it there and nowhere else.
+
+* C you'll need
+
+*Setting a flag bit.* LIMITED is a single bit in the flags byte, value 2, next to FIN, value 1. A packet that carries both has the flags byte 3. Combine flags with =|=, test them with =&=, never with ===, so that one flag doesn't hide the other. [[file:../c-notes.org::#bit-flags][C notes: bit flags]] has a small example. The log shows the flags by name, =flags=LIMITED= or =flags=FIN=, so you can see at once which bits your sender set.
+
+*Equality with a wrapping number.* =seq + 1 == limit= is safe even near the wrap: unsigned addition wraps, and two numbers are either equal or not. Only "before" and "after" need the difference trick from [[file:../c-notes.org::#unsigned-wraparound][C notes: numbers that wrap around]]. Take care that the addition happens in 32 bits: if =seq= is a =uint32_t=, =seq + 1= is a =uint32_t= too on the usual platforms, but a narrower type would be promoted to =int= first.
+
+Free reading: [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6.2.1][RFC 9293 3.8.6.2.1: Sender's Algorithm, When to Send Data]]. TCP has no flag like LIMITED; reading how TCP decides when to send shows the problem the flag solves.
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =no packet carries the LIMITED flag, expected it on seq 1023= | The flag is never set, or it is set on a variable that doesn't end up in the packet. | The code that builds the header of a DATA packet. |
+| =LIMITED was set on seq 0, 1, 2, 3, 4, 5, 6, 7 and more, expected only seq 1023= | The condition is "more to send" alone, without "seq + 1 = limit", or the flag is set with the wrong value and lands on a bit that is set anyway. | The condition for the flag. |
+| =LIMITED was set on seq 1022, expected only seq 1023= | The comparison is off by one: =seq + 2 = limit= or =seq = limit= with a different notion of the limit. | The condition for the flag. |
+| =LIMITED was set on seq 1023, but the stream ended at the limit= | The flag is set on the packet at the limit even when it is the FIN. | The "more to send" part of the condition. |
+| =the first 1024 packets didn't arrive within 8 s: 1023 packets in order, no FIN yet= | Changing the flags changed something else: the FIN flag or the payload of the last packet is lost. | The code that builds the header of a DATA packet. |
+
+The messages with numbers in them are shown as a typical run prints them; the numbers differ with the fault.
+
+* Questions for when the group is green
+
+- Why does the flag go on the last packet the limit allows and not on the first packet that has to wait?
+- What should happen to the flag when the packet with seq 1023 is lost and resent later? Does it matter?
+- Why is a sender that ends exactly at the limit not "limited"? What would the receiver do wrong if it believed so?
+- TCP has no such flag. How does a TCP receiver decide how large to make its window?

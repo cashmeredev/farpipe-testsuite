@@ -1,0 +1,103 @@
+#+title: 8.3 Sender: closing in on the path's size
+#+startup: showall
+
+In chapter 8.2 your sender learned to test one size. This group strings those tests together into a search. The suite plays a path that carries PROBEs up to 1300 bytes and ignores larger ones; your sender has to find that limit to within 8 bytes, and then stop. All cases test the sender (=[testee: send]=).
+
+|  Case | Title                                                   |
+|-------+---------------------------------------------------------|
+| 8.3.1 | a size the path carries gets confirmed                  |
+| 8.3.2 | the search gets within 8 bytes of what the path carries |
+| 8.3.3 | the search comes to an end                              |
+
+* What changes in the protocol, and why
+
+During a search the sender knows two sizes: the largest known to work (1200 at the start, later the largest a PROBE_ACK confirmed), and the smallest known to fail (the last one unanswered three times). The path's limit lies between them. Every PROBE tries the midpoint: a confirmation moves the lower bound up, a failure moves the upper bound down. The search is over when the two are less than 8 bytes apart ([[file:../../SPEC.org::*11. Path MTU probing][SPEC 11]]).
+
+This binary search is about cost. A failing size takes three tries, 300 ms or more; a working one, one round trip. Each size tried halves the open range: from the 256 bytes between 1200 and 1456, six sizes get it below 8. Going down one byte at a time would take over 150 failures, more than 45 seconds.
+
+The bounds in a correct run of case 8.3.3:
+
+#+begin_example
+ tried   outcome        known to work   known to fail
+                        1200            (none yet)
+ 1456    3 x no answer                  1456
+ 1328    3 x no answer                  1328
+ 1264    confirmed      1264
+ 1296    confirmed      1296
+ 1312    3 x no answer                  1312
+ 1304    3 x no answer                  1304
+         end: the path carries 1300, 1296 is confirmed
+#+end_example
+
+The reference stops here because it keeps its upper bound one below the failed size (1303). A search that keeps the failed size itself tries 1300 next, gets it confirmed, and stops then. Both are within 8 bytes, which is all the suite checks.
+
+Once the search is over, the sender sends no more PROBEs. The reference searches again after 10 minutes; no case waits that long.
+
+In this group the suite acknowledges everything but never raises its limit above 1024, so your sender soon stands still, waiting for the limit. The search has to go on during that wait.
+
+A sender that, after a failure, tries the failed size minus one stops here:
+
+#+begin_example
+8.3.1  FAIL  a size the path carries gets confirmed  [testee: send]
+  no PROBE the path carries was sent within 4 s, sizes tried: 1456, 1456, 1456, 1455, 1455, 1455,
+    ..., 1445, 1445, 1444, 1444, 1444, 1443 (40 in all)
+  Your program should have: kept going smaller after unanswered sizes until a PROBE of at most 1300
+                            bytes was confirmed, within 4 s.
+  next: after three unanswered tries the size counts as too large: try the midpoint between the
+        largest size known to work (1200 to begin with) and the smallest size that failed (spec 11)
+  ...
+  |   1314.1 ms  you sent      PROBE     conn_id=4fd79639 seq=1452 txn=0 +1452 bytes
+  |   1414.3 ms  you sent      PROBE     conn_id=4fd79639 seq=1452 txn=0 +1452 bytes
+  |   1514.4 ms  you sent      PROBE     conn_id=4fd79639 seq=1451 txn=0 +1451 bytes
+#+end_example
+
+* What your program has to do now
+
+At the start, the largest size known to work is 1200, and no size is known to fail, so 1456 itself is the first try.
+
+When a size has gone unanswered three times, it is the smallest known to fail, and the next PROBE tries the midpoint between the two bounds. When a PROBE_ACK confirms the size being tested, it is the largest known to work, and the next PROBE again tries the midpoint, now above the confirmed size. Each new size gets its three tries, as in chapter 8.2.
+
+Before each new size, the sender checks whether the bounds are less than 8 bytes apart. If they are, the search is over and no further PROBE goes out. A confirmed size is never tried again.
+
+All of this goes on while the peer's limit holds the sender back. The PROBEs and their deadlines don't depend on DATA packets being in flight.
+
+* Where it lands in your code
+
+The bounds move where chapter 8.2 decides that a size failed and where a PROBE_ACK is handled. Both events lead to the same next step, choosing the next size or ending the search, and that step has to behave the same in both.
+
+Look at every place where your sender waits. Since stage 5 it also waits for the limit to move, not only for an ACK of a packet in flight. If that wait doesn't end at the PROBE's deadline, the search stalls once the limit is reached, and 8.3.1 fails with only the first sizes tried.
+
+* The first step
+
+Case 8.3.1 only needs some PROBE confirmed within 4 s: after a failure, try the midpoint, and keep the search running while the sender waits for the limit.
+
+* C you'll need
+
+*Midpoints in integers.* =(a + b) / 2= rounds down, =(a + b + 1) / 2= rounds up. Either works, but when the bounds are 1 apart, rounding down lands on the size already confirmed. The stop condition has to end the search before that.
+
+#+begin_src c
+unsigned short lo = 10, hi = 13;     /* shelf heights in cm */
+int down = (lo + hi) / 2;            /* 11 */
+int up   = (lo + hi + 1) / 2;        /* 12 */
+#+end_src
+
+*Unsigned distances.* =hi - lo= on unsigned values is meaningful only while =hi >= lo=. If a bug puts the upper bound below the lower one, the difference wraps to a huge number, and "less than 8 apart" never becomes true. =hi < lo + 8= avoids the subtraction. See [[file:../c-notes.org::#unsigned-wraparound][C notes: numbers that wrap around]].
+
+For how a real protocol chooses probe sizes, see [[https://www.rfc-editor.org/rfc/rfc8899.html#section-5.3][RFC 8899, section 5.3]] and [[https://www.rfc-editor.org/rfc/rfc8899.html#section-5.3.2][section 5.3.2]]; farpipe's search is a reduced form of theirs.
+
+* Why it breaks
+
+| What the suite says                                                                                                                                       | Usual cause                                                                                                      | Where to look                                                    |
+|-----------------------------------------------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------------------------------------------------------+------------------------------------------------------------------|
+| =no PROBE the path carries was sent within 4 s, sizes tried: 1456, 1456, 1456, 1455, 1455, 1455, ..., 1445, 1445, 1444, 1444, 1444, 1443 (40 in all)=     | After a failure the next size is one below it instead of the midpoint.                                           | The choice of the next size.                                     |
+| =no PROBE the path carries was sent within 4 s, sizes tried: 1456, 1456, 1456=                                                                            | The search stops while the sender waits for the limit to move.                                                   | The wait for the limit; whether it ends at the PROBE's deadline. |
+| =the largest size confirmed after 4 s was 1264, expected the search to get within 8 bytes of 1300; sizes tried: 1456, 1456, 1456, 1328, 1328, 1328, 1264= | A confirmation ends the search instead of moving the lower bound and trying higher.                              | What happens on a PROBE_ACK.                                     |
+| =the search isn't over after 4 s, sizes tried so far: 1456, 1456, 1456, 1328, 1328, 1328, ..., 1376, 1376, 1336, 1336, 1336, 1316 (42 in all)=            | When the bounds meet, the search starts over at once instead of stopping.                                        | The stop condition and what follows it.                          |
+| =confirmed sizes were probed again: 1264, 1296, 1300, 1300=                                                                                               | The bounds got 1 apart, the midpoint rounded down to the confirmed size, and the stop condition didn't catch it. | The stop condition; the rounding of the midpoint.                |
+
+* Questions for when the group is green
+
+- What does each bound promise, and which one is just a guess?
+- Why stop at 8 bytes instead of finding the exact size?
+- A confirmed size is cheap to test and a failing one is expensive. Would a next size closer to the lower bound pay off?
+- Why search again every ten minutes? What could have changed on the path?

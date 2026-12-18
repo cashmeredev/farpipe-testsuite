@@ -1,0 +1,96 @@
+#+title: 0.2 UDP echo server
+#+startup: showall
+
+The second server does the same job over UDP: every datagram goes back, unchanged, to whoever sent it. It is the program farpipe grows out of: every farpipe packet is a UDP datagram, and your stage-1 receiver starts like this server. The suite starts it with the port to listen on. All cases test the UDP echo server (=[testee: udp_echo]=) and cite no spec section.
+
+| Case  | Title                                                       |
+|-------+-------------------------------------------------------------|
+| 0.2.1 | a datagram is echoed back to its sender                     |
+| 0.2.2 | UDP preserves message boundaries: four datagrams, four echoes |
+| 0.2.3 | an empty datagram is still a datagram                       |
+| 0.2.4 | 1472 bytes come back in full                                |
+| 0.2.5 | two clients, each gets its own echo                         |
+
+* What changes in the protocol, and why
+
+UDP has no connections. A server creates one socket, binds it to its port, and receives datagrams on it from anyone: no =listen=, no =accept=, no second socket per client. So every datagram arrives with the address it came from: =recvfrom= fills in the sender's IP address and port. To answer, the server passes that address to =sendto=, on the same socket, so the reply leaves from the server's own port, where the client expects it (0.2.1).
+
+UDP keeps the boundaries of datagrams. One =sendto= produces one datagram, and one =recvfrom= returns exactly one, whole. An echo server sends back each datagram on its own, with exactly the length =recvfrom= reported (0.2.2).
+
+That length may be 0. On a TCP socket a 0 means end of stream; on a UDP socket it is an empty datagram, and the server sends an empty datagram back and keeps going (0.2.3).
+
+The part of a datagram that doesn't fit into the receive buffer is thrown away without an error. The largest UDP payload that fits into one 1500-byte Ethernet frame is 1472 bytes (1500 minus 20 for IPv4 and 8 for UDP), and the suite expects all of it back (0.2.4). No farpipe packet is larger: a 16-byte header and at most 1456 bytes of payload make exactly 1472.
+
+One socket serves everybody: each datagram is answered to the address it came from, so each client receives only its own echoes (0.2.5).
+
+#+begin_example
+ client A (port 40001)            your server (port 5000)           client B (port 40002)
+ "A0"  ---------------------->    recvfrom: "A0" from :40001
+       <----------------------    sendto :40001  "A0"
+                                  recvfrom: "B0" from :40002  <---------------  "B0"
+                                  sendto :40002  "B0"         --------------->
+ ""    ---------------------->    recvfrom: 0 bytes from :40001
+       <----------------------    sendto :40001  (0 bytes)
+#+end_example
+
+The log decodes every datagram as a farpipe packet where it can, so short ones are marked as too short for a header; that doesn't matter in this stage. What =fpt next 0.2= prints for a server that sends each echo from a new socket:
+
+#+begin_example
+0.2.1  FAIL  a datagram is echoed back to its sender  [testee: udp_echo]
+  the echo came from port 34973, expected the server's port 53143
+  Your program should have: sent the 13-byte datagram back to the address it came from within 1 s,
+                            from the port it listens on.
+  next: answer on the socket the datagram arrived on, so the echo comes from the port the server
+        listens on
+  ...
+  |      7.2 ms  you received  13 bytes, too short for a header: 68656c6c6f2066617270697065
+  |      7.4 ms  you sent      13 bytes, too short for a header: 68656c6c6f2066617270697065
+#+end_example
+
+* What your program has to do now
+
+Your server binds a UDP socket to the port from its command line and runs until it is stopped. For each datagram that arrives, it sends a datagram with the same bytes and length back to the address it came from, on the same socket: a full 1472-byte one and an empty one alike, from one client or several. Nothing in a datagram's content or size ends the server.
+
+* Where it lands in your code
+
+The setup is shorter than for TCP: create the socket and bind it. The rest is receiving one datagram and answering it, over and over. Between the two calls, the data, its length, and the sender's address have to be at hand, and the receive buffer must be large enough for the largest datagram.
+
+If you wrote your TCP server first, it is tempting to treat a return value of 0 the way you did there. Deciding what a return value means is exactly where the two servers differ.
+
+* The first step
+
+Run =fpt next 0.2=. It stops at 0.2.1, which needs a server that receives one datagram with =recvfrom= and sends the same bytes back with =sendto=, to the reported address, on the same socket.
+
+* C you'll need
+
+*recvfrom and its address arguments.* =recvfrom= takes a pointer to an address structure and a pointer to its length, of type =socklen_t=. You set the length to the size of your structure before the call, and the call sets it to the size of the address it stored. Set it again before every call. =struct sockaddr_in= holds an IPv4 address; =struct sockaddr_storage= holds any kind. Passing the same structure and length to =sendto= answers exactly that sender. See [[https://beej.us/guide/bgnet/html/#sendtorecv][Beej's Guide 5.8: sendto() and recvfrom()]] and [[https://beej.us/guide/bgnet/html/#recvman][Beej's Guide 9.18: recv(), recvfrom()]].
+
+*Return values.* =recvfrom= returns an =ssize_t=: the datagram's length, possibly 0, or -1 on an error. Check for -1 first; converted to =size_t=, -1 becomes the largest possible size.
+
+*Buffer sizes.* A datagram that doesn't fit is cut off silently, and the return value is the buffer's size, not the datagram's. See [[file:../c-notes.org::#datagram-sizes][C notes: datagram sizes]].
+
+*Trying it by hand.* =nc -u= sends each line you type as one datagram:
+
+#+begin_example
+./build/udp_echo 5001          # terminal 1
+nc -u 127.0.0.1 5001           # terminal 2
+#+end_example
+
+A full UDP example with both sides: [[https://beej.us/guide/bgnet/html/#datagram][Beej's Guide 6.3: Datagram Sockets]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =no echo within 1000 ms= | The server sends to the wrong address, or not at all. | The send call and the address passed to it. |
+| =the echo came from port 38019, expected the server's port 51038= | The echo goes out on a second socket, which has a port of its own. | Which socket the send call uses. |
+| =no echo of the empty datagram within 1000 ms= | A return value of 0 is taken as the end. | Where a return value is interpreted. |
+| =echo is 1024 bytes, expected 1472= | The receive buffer is smaller than the datagram. | The size of the receive buffer. |
+| =client A received [b'A0', b'A1', b'A2', b'B0', b'B1', b'B2'], expected [b'A0', b'A1', b'A2']= | The server remembers the first client's address and answers everyone there. | Where the address for the reply comes from. |
+
+* Questions for when the group is green
+
+- Why doesn't a UDP server need =listen= or =accept=? What does it lose by not having them?
+- What does a return value of 0 from =recvfrom= mean, and why is that different from TCP?
+- What happens to a 2000-byte datagram on a path whose frames hold 1500 bytes?
+- Nothing in UDP tells your server that a reply was lost. If you wanted to know, what would the client have to do?

@@ -1,0 +1,92 @@
+#+title: 5.10 Sender: idle timeout
+#+startup: showall
+
+The last group of the stage gives your sender the way out that [[file:5.9-receiver-keepalive-and-idle-timeout.org][chapter 5.9]] gave your receiver. A sender whose receiver has vanished would otherwise resend forever. Now it gives up after 15 seconds without a word from the peer, reports an error, and exits with a nonzero status. The single case is slow. It tests the sender (=[testee: send]=).
+
+| Case   | Title                                           |
+|--------+-------------------------------------------------|
+| 5.10.1 | a sender that hears nothing gives up after 15 s (slow) |
+
+* What changes in the protocol, and why
+
+The rule of chapter 5.9 holds for every side ([[file:../../SPEC.org::*10. Keepalive and idle timeout][SPEC 10]]): a side that hasn't received a valid packet for its connection within 15 seconds treats the connection as dead and reports an error. The keepalive holds for every side too, but this case doesn't check the sender's.
+
+A sender is never quite silent: it resends when its timer runs out. That makes it easy to overlook that it, too, can wait forever. Resending faithfully into the void is busy, but just as stuck.
+
+And since stage 4 your sender backs off ([[file:../../SPEC.org::*7.3 Loss detected by timeout][SPEC 7.3]]): with a 200 ms base, the gaps grow to 400 ms, 800 ms, 1.6 s, 3.2 s, 6.4 s and 12.8 s. A sender that only wakes up to resend sleeps right through the 15-second mark.
+
+#+begin_example
+  time    your sender                                the suite
+     0    SYN            ----------------------->
+          (SYNACK)       <-----------------------    then nothing, ever
+   0.2 s  resend ...  0.6 s  1.4 s  3.0 s  6.2 s  12.6 s
+                         (next resend would be at 25.4 s)
+  15.0 s  15 s since the SYNACK: error on stderr, exit 1
+#+end_example
+
+A sender without an idle timeout is still at it when the suite stops waiting:
+
+#+begin_example
+5.10.1  FAIL  a sender that hears nothing gives up after 15 s  [testee: send]
+  the testee is still running after 19 s of silence
+  Your program should have: kept resending and then exited with a nonzero status between 12 and 19 s
+                            after the suite went silent.
+  next: a side that hasn't received a valid packet of its connection for 15 s treats the connection
+        as dead: it reports an error on stderr and exits with a nonzero status (spec 10)
+  ...
+  |  16611.6 ms  you sent      ACK       conn_id=34f08c63 cum=0 limit=1024 ack_txn=0 ack_delay=0us nbits=0
+  |  17611.8 ms  you sent      ACK       conn_id=34f08c63 cum=0 limit=1024 ack_txn=0 ack_delay=0us nbits=0
+  |  18612.8 ms  you sent      ACK       conn_id=34f08c63 cum=0 limit=1024 ack_txn=0 ack_delay=0us nbits=0
+#+end_example
+
+* What your program has to do now
+
+Every valid packet of the connection counts as a sign of life: the SYNACK, every ACK, and every DATA packet since chapter 5.6. When 15 seconds pass without one, the sender writes a message to stderr and exits with a nonzero status, whatever it was doing: sending, resending, waiting at the limit, or waiting for the ACK of its FIN.
+
+In case 5.10.1 the suite completes the handshake and goes silent. Your sender must exit with a nonzero status between 12 and 19 seconds after the SYNACK. Status 0 is wrong, because the stream was never delivered; much earlier than 15 seconds is wrong, because a long outage might still end.
+
+* Where it lands in your code
+
+Where your sender waits for packets, the idle timeout becomes one more deadline, and the wait ends at the earliest one. If your sender already waits the way your receiver does since chapter 5.9, this case may pass at once.
+
+Only a datagram that passed the checks for invalid packets moves the idle deadline; an ACK ignored as impossible (chapter 5.7) is no sign of life, and neither is anything your sender sends itself.
+
+Giving up is a second way to finish, next to "my FIN is acknowledged". Only the normal one returns 0.
+
+* The first step
+
+Case 5.10.1 is the whole group: add the 15-second deadline to your sender's wait, and leave with an error when it passes.
+
+* C you'll need
+
+*The earliest of several deadlines, again.* Up to three now: resend, keepalive, idle timeout. Wait until the earliest one that is set, so a long backoff can't hide the idle timeout. See [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]].
+
+*Overflow in timeouts.* =poll= takes an =int= in milliseconds, plenty. But microseconds or a backoff shift can overflow 32 bits much earlier; keep times in a signed 64-bit integer until the conversion for =poll=.
+
+#+begin_src c
+int64_t left_us = alarm_at_us - now_us;   /* a kitchen timer */
+int left_ms = (int)((left_us + 999) / 1000);
+#+end_src
+
+*An error exit.* A message on stderr and a nonzero status. =perror= doesn't fit: no system call failed, so =errno= says nothing. See [[file:../c-notes.org::#exit-status][C notes: exit status]].
+
+Free reading: [[https://beej.us/guide/bgnet/html/#poll][Beej's Guide 7.2: poll(), synchronous I/O multiplexing]], [[https://beej.us/guide/bgnet/html/#pollman][Beej's Guide 9.17: poll()]], and [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.4][RFC 9293 3.8.4: TCP Keep-Alives]].
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =the testee is still running after 19 s of silence= | No idle timeout in the sender, or it is checked only when the sender wakes up to resend. | How the time to wait is computed. |
+| =the testee is still running after 19 s of silence= (with keepalives in the log) | The sender's own sending moves the idle deadline. | What moves the idle deadline. |
+| =the testee exited with status 0 after 15.0 s, expected a nonzero exit status= | The timeout ends like a normal end. | How your sender finishes. |
+| =the testee gave up after 3.2 s, expected about 15 s= | The sender gives up after a number of resends, not after 15 s of silence. | When your sender gives up. |
+| =testee 'send' exited with status 1= (in an earlier case of the stage) | The idle timeout is far too short, or received packets don't move it. | The idle deadline. |
+
+Messages with numbers are shown as a typical run prints them.
+
+* Questions for when the group is green
+
+- Why does the sender's resending not count as a sign that the connection is alive?
+- Without the cap of 64, what would happen to a sender after a long outage that ends just before the idle timeout?
+- Which deadlines does only one of your two programs have?
+- When your sender exits with an error, what does the receiver know about the stream, and what not?

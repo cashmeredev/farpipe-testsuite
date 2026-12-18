@@ -1,0 +1,115 @@
+#+title: 7.2 Sender: a fast start without a full queue
+#+startup: showall
+
+After [[file:7.1-sender-pacing-at-the-delivery-rate.org][chapter 7.1]] your sender finds the link's rate and holds it. This group is about the first second: how quickly the sender gets up to speed, and how it gets rid of the queue it builds on the way. All cases test the sender, started without a rate (=[testee: send]=), on the 4 Mbit/s link with a 40 ms round trip.
+
+|  Case | Title                                     |
+|-------+-------------------------------------------|
+| 7.2.1 | the rate is found within the first second |
+| 7.2.2 | the link's queue doesn't keep overflowing |
+| 7.2.3 | no standing queue                         |
+
+* What changes in the protocol, and why
+
+At the start, the sender knows nothing about the path. Raising the rate slowly leaves a fast link idle for seconds, and most transfers are over before that. Starting at a high guess floods a slow link. The usual answer, in TCP as in BBR, is to start small and grow exponentially, about doubling the amount delivered every round trip. From a few packets, that reaches 4 Mbit/s within a handful of round trips.
+
+This needs a round trip the sender can count. A simple one: a round begins when a packet is sent and ends when the ACK for that packet, or for a later one, arrives. Then the next round begins with the next packet sent.
+
+To double what is delivered each round, the sender paces well above its estimate and allows correspondingly more data in flight. The reference uses a factor of about 2.9 for both; the BBR draft explains why. While the link has room, each round's samples are about twice the previous round's.
+
+The sender stops growing when growing stops working: once the link is full, the delivery rate no longer rises. The reference's rule, from BBR: when the estimate hasn't grown by at least a quarter over three rounds in a row, the link is full. ([[file:../../SPEC.org::*12. Sending rate][SPEC 12]] calls the reference only "a simplified form of BBR"; these are reference values, not requirements.)
+
+By then the sender has overshot, sending up to three times what the link carries, and the surplus sits in the link's queue. If it simply continued at the estimate, that queue would never empty, and every packet would wait in it: a standing queue. It costs no throughput, but it adds its full length to every round trip, for every connection sharing the link. So the start has a second phase, the drain: the sender paces below the estimate (the reference uses the inverse of the start factor) until no more than the estimate times the shortest round trip is in flight. Then the steady state of chapter 7.1 begins.
+
+#+begin_example
+ pacing rate
+   ^
+   |        /|
+   |       / |                  probing as in 7.1
+   |      /  |    _    _    _    _    _    _
+   | ----/---|---/ \__/ \__/ \__/ \__/ \__/ \__   the link's rate
+   |    /    |__|
+   |   /      drain: below the rate until the queue is empty
+   |  /
+   | /  start: about doubling every round trip
+   +---------------------------------------------------> time
+#+end_example
+
+The suite's summaries of a correct run, from cases 7.2.1, 7.2.2, and 7.2.3:
+
+#+begin_example
+  1056.8 ms                (492 kB came through in the first second)
+  6171.9 ms                (the link dropped 155 of 2656 packets (5.8%), 0 of them after the first second (0.0%))
+  5049.9 ms                (2.0-5.0 s: 3.90 Mbit/s through a 4 Mbit/s link (98%), median wait in the queue 3 ms, 0 packets dropped)
+#+end_example
+
+A sender that grows too timidly stops at the first case:
+
+#+begin_example
+7.2.1  FAIL  the rate is found within the first second  [testee: send]
+  218 kB came through in the first second, expected at least 250
+  Your program should have: raised its rate quickly enough that at least 250 kB came through the 4
+                            Mbit/s link in the first second.
+  next: at the start, raise the rate quickly, about doubling it every round trip, until the measured
+        delivery rate stops growing (spec 12)
+  ...
+  |    986.3 ms  you sent      DATA      conn_id=bd017ac6 seq=169 txn=169 +1200 bytes
+  |    987.7 ms  you received  ACK       conn_id=bd017ac6 cum=159 limit=1183 ack_txn=158 ack_delay=4us nbits=0
+#+end_example
+
+* What your program has to do now
+
+Started without a rate, your sender goes through three phases in this order.
+
+At the start it paces well above its estimate, so that what is delivered about doubles every round trip, and it allows enough data in flight for that. At least half of what the 4 Mbit/s link could carry must come through in the first second.
+
+It leaves the start when the estimate has not grown by a quarter for about three rounds, not earlier, and it never starts over. Over the whole 3 MB transfer the link may drop at most 12% of what the sender sends, and after the first second at most 1%.
+
+Then it paces below the estimate until the data in flight is down to the estimate times the shortest round trip, and only then moves on to the steady state. From second 2 to 5, half of the packets must wait 30 ms or less in a queue that can hold 100 ms.
+
+Losses during the start are resent as always and don't change the rate.
+
+* Where it lands in your code
+
+The rate control from chapter 7.1 already applies a factor to the estimate. The start and the drain are two more settings of that factor and of the allowance for data in flight. Which one applies changes on a few events: the end of a round, the estimate's growth over the last rounds, and the amount in flight.
+
+The end of a round is noticed where ACKs are handled, where the samples are taken. Whether the estimate grew by a quarter is judged once per round, not after every ACK: within a round the samples go up and down.
+
+* The first step
+
+Case 7.2.1 only looks at the first second. Start by counting rounds and pacing well above the estimate during the start; leaving the start is the next case.
+
+* C you'll need
+
+*Comparing growth without floating point.* "At least a quarter more" is =now >= before + before / 4= in integers. Divide the smaller side rather than multiply the larger one, so nothing overflows.
+
+#+begin_src c
+/* did this year's harvest beat last year's by at least a quarter? */
+bool grew_a_quarter(uint64_t this_year, uint64_t last_year)
+{
+  return this_year >= last_year + last_year / 4;
+}
+#+end_src
+
+*Enumerations and switch.* A value that can be one of a few named possibilities is commonly an =enum=, handled with a =switch=. Compile with warnings on: =-Wswitch= (part of =-Wall=) reports a =switch= that forgets one of the values.
+
+Free reading: the BBR draft's sections [[https://datatracker.ietf.org/doc/html/draft-ietf-ccwg-bbr#name-startup][Startup]] and [[https://datatracker.ietf.org/doc/html/draft-ietf-ccwg-bbr#name-drain][Drain]] (a newer BBR, with more detail than you need), [[https://en.cppreference.com/w/c/language/enum][Enumerations on cppreference.com]], [[https://en.cppreference.com/w/c/language/switch][switch statement on cppreference.com]].
+
+* Why it breaks
+
+| What the suite says                                                                      | Usual cause                                                                                | Where to look                                          |
+|------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------+--------------------------------------------------------|
+| =218 kB came through in the first second, expected at least 250=                         | The start grows too slowly: the factor is too small, or the estimate rarely grows.         | The factor in the start phase; how rounds are counted. |
+| =testee 'send' was killed by SIGFPE=                                                     | An integer division by an interval or a round trip of 0, typically in the first samples.   | The computation of a sample.                           |
+| =the link dropped 37.1% of the testee's packets, expected 12% at most=                   | The sender never leaves the start, or far too late.                                        | The check at the end of each round.                    |
+| =after the first second the link still dropped 2.5% of the packets, expected 1% at most= | After the start the sender paces above the estimate most of the time.                      | The factor outside the start phase.                    |
+| =the median wait in the link's queue was 76 ms, expected 30 ms at most=                  | No drain, or the start's allowance for data in flight is kept, so the queue never empties. | What changes when the start ends; the drain's end.     |
+
+The numbers in the messages differ from run to run.
+
+* Questions for when the group is green
+
+- Why does the exit rule wait for three rounds without growth instead of one?
+- Could a sender find the rate at the start without ever building a queue? What would it cost?
+- A standing queue doesn't lower the throughput at all. Who is hurt by it?
+- A 50 kB transfer never leaves the start on this link. What does that mean for the many short transfers on the internet?

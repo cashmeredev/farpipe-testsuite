@@ -1,0 +1,99 @@
+#+title: 5.1 Receiver: moving the limit
+#+startup: showall
+
+Every ACK of your receiver has carried a =limit= since chapter 2.1. So far it only had to be "somewhere past cum". In this group it gets its real meaning: how much more the receiver is willing to take, moving forward as the stream is read. All cases test the receiver (=[testee: recv]=).
+
+| Case  | Title                                                           |
+|-------+-----------------------------------------------------------------|
+| 5.1.1 | after 1024 packets have been read, the limit is at least 2048   |
+| 5.1.2 | the limit only moves forward and stays within one window of cum |
+| 5.1.3 | 5000 packets flow through a window of 1024 within 2 s           |
+
+* What changes in the protocol, and why
+
+A receiver can only keep so much: early packets wait for their hole, and packets in order wait until the application reads them. Flow control keeps the sender from overrunning it: the receiver says how far the sender may go, and the sender stays below that point ([[file:../../SPEC.org::*8. Flow control][SPEC 8]]).
+
+The limit is the seq of the first packet the application hasn't fully read, plus the window, which starts at 1024 packets. For your receiver "the application" is the code that writes to stdout: a packet counts as read once its payload has been written.
+
+Consequences: the limit moves forward when the application reads, and only then. It is never below cum and at most one window past it. It never moves backward, because the sender may already have sent up to the old value. The window grows only in [[file:5.4-receiver-growing-the-window.org][chapter 5.4]].
+
+A sender at the limit stops and waits for an ACK. If the application reads later than the data arrived, nothing would announce the new limit, so the receiver sends an ACK on its own; the reference does that after every 64 packets read.
+
+#+begin_example
+  your receiver                               the suite as sender
+  window 1024, nothing read yet
+  limit = 0 + 1024 = 1024     <------------   DATA seq=0 ... seq=1023
+                                              (stops: next seq is 1024)
+  stdout gets seq 0..1023
+  limit = 1024 + 1024 = 2048  ------------>   ACK cum=1024 limit=2048
+#+end_example
+
+A receiver that announces a fixed limit of 1024 fails the first case:
+
+#+begin_example
+5.1.1  FAIL  after 1024 packets have been read, the limit is at least 2048  [testee: recv]
+  all 1024 packets are ACKed, but the highest limit announced is 1024, expected at least 2048
+  Your program should have: announced a limit of at least 2048 once all 1024 packets of the first
+                            window had arrived and been read.
+  next: announce in every ACK a limit of the first packet the application hasn't read yet plus the
+        window (1024 packets for now), so the limit moves forward as the stream is read; when it
+        moves without new data arriving, send an ACK anyway so a waiting sender finds out (spec 8)
+  ...
+  |     53.4 ms  you received  DATA      conn_id=5eed1234 seq=1023 txn=1023 +5 bytes
+  |     53.4 ms  you sent      ACK       conn_id=5eed1234 cum=1017 limit=1024 ack_txn=1016 ack_delay=3us nbits=0
+  |     55.5 ms  you sent      ACK       conn_id=5eed1234 cum=1024 limit=1024 ack_txn=1023 ack_delay=2077us nbits=0
+#+end_example
+
+* What your program has to do now
+
+Every ACK announces the first seq not yet read plus 1024. Your receiver writes each packet as soon as everything before it has arrived, so for it the limit is usually cum + 1024. If you already compute it that way, the group may pass at once. The cases make sure of three properties later groups rely on.
+
+The limit moves as the stream is read: after one full window has been written out, an ACK must say at least 2048 (5.1.1). If your receiver ever reads later than data arrives, it sends an ACK when the limit has moved.
+
+The limit is never lower than in an earlier ACK, never lower than the cum of the same ACK, and never more than 1024 past cum while the window is 1024 (5.1.2, checked on every ACK of a 3000-packet transfer).
+
+And it moves fast enough: 5000 packets within 2 seconds, then the FIN, your exit with status 0, and the whole stream on stdout (5.1.3).
+
+* Where it lands in your code
+
+The code that writes the ACK body already writes a limit; what changes is where the number comes from: how far the stream has been written to stdout, and the window, fixed at 1024 for now. Your receiver also has to be able to tell, when it builds an ACK, the highest limit it has announced before, so it never announces less.
+
+The code that decides whether to keep an early packet has compared with a limit since stage 3. It must use the same value the ACKs announce; two notions of the limit give packets that are ACKed but dropped.
+
+* The first step
+
+Run =fpt next 5=. Case 5.1.1 sends one window of 1024 packets and needs an ACK afterwards whose limit is at least 2048.
+
+* C you'll need
+
+*Comparing positions in a stream that wraps.* seq, cum and limit wrap after 4294967295 ([[file:../../SPEC.org::*1. Overview][SPEC 1]]). "Before the limit" and "no lower than the last limit" take the difference and look at its sign; see [[file:../c-notes.org::#unsigned-wraparound][C notes: numbers that wrap around]]. The suite never reaches the wrap, so it can't tell a plain =<= from the right comparison; check that yourself.
+
+*Keeping the maximum* of wrapping numbers uses the same comparison:
+
+#+begin_src c
+/* a turnstile counter that wraps: keep the highest count any gate has reported */
+if ((int32_t)(reported - highest) > 0)
+  highest = reported;
+#+end_src
+
+Free reading: [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6][RFC 9293 3.8.6: Managing the Window]] and [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6.2.2][RFC 9293 3.8.6.2.2: Receiver's Algorithm, When to Send a Window Update]]. TCP counts bytes where farpipe counts packets.
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =all 1024 packets are ACKed, but the highest limit announced is 1024, expected at least 2048= | The limit is a constant or doesn't follow what has been written. | The code that writes the ACK body. |
+| =the limit went from 2048 back to 1024= | The limit is computed fresh and can come out lower. | Where the limit is computed. |
+| =an ACK has limit=0 below its cum=1= | Some ACKs don't set the limit, often ones built in a second place. | Every place that builds an ACK. |
+| =an ACK has limit=5008 with cum=8: more than 1024 packets, although nothing asked for a bigger window= | The window is larger than 1024, or the limit isn't computed from the read position. | The computation of the limit. |
+| =the testee's stdout doesn't match what was sent, starting at byte 5120= | The room for early packets is smaller than the window. | How early packets are kept. |
+| =the FIN on seq=5000 was sent repeatedly for 3 s and never ACKed= | The FIN's seq is treated as past the limit. | The check that decides whether to keep a packet. |
+
+Messages with numbers are shown as a typical run prints them.
+
+* Questions for when the group is green
+
+- Why does the limit count from the first packet the application hasn't read, and not from cum? When do the two differ?
+- Why is a limit that moves backward dangerous?
+- What would happen without the ACK sent when the application reads, if the sender had stopped at the limit?
+- TCP's window counts bytes, farpipe's counts packets. What does each choice make easier?

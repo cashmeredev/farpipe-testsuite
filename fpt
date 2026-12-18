@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Entry point: ./fpt list, ./fpt show, ./fpt run, ./fpt next."""
+import os
+import sys
+
+# SIGPIPE stays ignored (Python's default): a testee that closes a TCP connection early must make
+# the suite's send fail with an error the case reports, not end fpt. "fpt list | head" is handled
+# in fptest.cli.main.
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+from fptest.cli import main  # noqa: E402
+
+sys.exit(main())

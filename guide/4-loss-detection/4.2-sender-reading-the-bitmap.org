@@ -1,0 +1,100 @@
+#+title: 4.2 Sender: reading the bitmap
+#+startup: showall
+
+The ACKs your sender receives have carried a bitmap since stage 3, and your sender has ignored it. This group makes it read the bitmap: a packet whose bit is set has arrived and is done, even while cum is stuck below it. With that, the timer resends only what is really missing. All cases test the sender (=[testee: send]=).
+
+| Case  | Title                                                      |
+|-------+------------------------------------------------------------|
+| 4.2.1 | only the missing packet is resent                          |
+| 4.2.2 | four holes, four retransmissions                           |
+| 4.2.3 | packets the bitmap covers stay settled while cum is stuck  |
+
+* What changes in the protocol, and why
+
+In chapter 3.3, one lost packet cost a whole window of retransmissions. On a congested path every needless copy competes with the packets that matter.
+
+The receiver from [[file:4.1-receiver-bitmap.org][chapter 4.1]] says exactly which packets above cum it holds. [[file:../../SPEC.org::*5. Sending data][SPEC 5]] draws the consequence: a packet is covered when its seq is before cum or its bit is set. A covered packet is done. It is never resent, and it stays done even if a later, delayed ACK doesn't show its bit. Bit =i= stands for seq =cum + 1 + i= ([[file:../../SPEC.org::*3.2 ACK][SPEC 3.2]]). An ACK whose datagram is too short for the bitmap its nbits announces is ignored as a whole.
+
+The timer rule of [[file:../../SPEC.org::*7.3 Loss detected by timeout][SPEC 7.3]] doesn't change; only "in flight" does. A covered packet is no longer in flight, so the timer passes over it.
+
+The window doesn't change: the stream can't move past the hole, and neither can the limit.
+
+Case 4.2.1, from a sender that reads the bitmap. The suite treats the first copy of seq 5 as lost:
+
+#+begin_example
+     2.9 ms                (the suite treats seq=5 txn=5 as lost)
+     ...
+     3.1 ms  you sent      DATA      conn_id=1b6fb9b1 seq=20 txn=20 flags=FIN
+     3.1 ms  you received  ACK       conn_id=1b6fb9b1 cum=5 limit=1029 ack_txn=20 ack_delay=1us nbits=16 bitmap=fffe
+   203.3 ms  you sent      DATA      conn_id=1b6fb9b1 seq=5 txn=21 +1200 bytes
+   203.3 ms  you received  ACK       conn_id=1b6fb9b1 cum=21 limit=1045 ack_txn=21 ack_delay=15us nbits=0
+#+end_example
+
+The bitmap =ff fe= covers seq 6 to 20, so seq 5 is the only packet left to resend.
+
+A sender that ignores the bitmap stops at the first case:
+
+#+begin_example
+4.2.1  FAIL  only the missing packet is resent  [testee: send]
+  the testee resent seq 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, but only seq 5 was lost
+  Your program should have: resent seq 5, whose first copy was lost, and no packet that the bitmap
+                            had already covered.
+  next: an ACK also covers a packet through its bit in the bitmap: such a packet is done and is
+        never resent, even while cum is stuck below it (spec 3.2, 5)
+  ...
+#+end_example
+
+* What your program has to do now
+
+When an ACK arrives, the sender first checks its length: at least a 20-byte body, plus the nbits / 8 bytes the body announces. A shorter ACK is ignored. Then everything below cum is done, as before. Then, for each set bit =i=, the packet with seq cum + 1 + i is covered, if the sender has it in flight. Bits for seqs never sent are ignored.
+
+A covered packet stays covered; a later ACK that doesn't show its bit doesn't bring it back.
+
+When the timer runs out, the sender resends only packets that have waited longer than the timeout and that no ACK covers, timeout after timeout, until an ACK covers them.
+
+* Where it lands in your code
+
+The code that reads an ACK grows a second part after cum: reading nbits and the bitmap, with the length check in front of it.
+
+Your sender now has to know, for each packet in flight, whether an ACK has covered it. A covered packet above cum still can't be replaced by new data, because the window can't move past the hole, but nothing resends it.
+
+The resend decision skips covered packets. That is the only change there.
+
+* The first step
+
+Case 4.2.1 loses one packet in the middle of the window. Your sender must treat packets whose bits are set as done and not resend them when the timer runs out.
+
+* C you'll need
+
+*Testing a bit in a received bitmap.* Bit =i= is in byte =i / 8= under the mask =0x80 >> (i % 8)=; test with =&=. nbits comes from the wire and is untrusted: check that byte =i / 8= lies inside the datagram before you read it. See [[file:../c-notes.org::#bit-arrays][C notes: bits in an array of bytes]].
+
+#+begin_src c
+/* a received seat map: is a seat taken? 'len' is the number of bytes received */
+bool seat_taken(const uint8_t *map, size_t len, unsigned seat)
+{
+  if (seat / 8 >= len) return false;
+  return map[seat / 8] & (0x80 >> (seat % 8));
+}
+#+end_src
+
+*16 bits from the wire.* nbits is in network byte order: convert with =ntohs=. See [[file:../c-notes.org::#byte-order][C notes: numbers in network byte order]].
+
+*From a bit to a packet.* =cum + 1 + i= in unsigned 32-bit arithmetic; whether it is in flight is a distance check, as in chapter 3.3. See [[file:../c-notes.org::#unsigned-wraparound][C notes: numbers that wrap around]].
+
+Free reading: [[https://www.rfc-editor.org/rfc/rfc2018.html#section-1][RFC 2018, section 1]] and [[https://www.rfc-editor.org/rfc/rfc2018.html#section-5][section 5]] on how a TCP sender uses selective acknowledgments.
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =the testee resent seq 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, but only seq 5 was lost= | The bitmap isn't read. | The code that reads an ACK: the part after cum. |
+| =the testee resent seq 3, 4, 9, 10, 15, 16, but only seq 3, 4, 9, 15 was lost= | Each bit is mapped to a seq one off. | The seq computed from a bit: bit 0 is cum + 1. |
+| =the testee resent seq 0, 5, but only seq 0 was lost= | A later ACK without the bit uncovers a covered packet. | Where coverage is undone. |
+| =the stream isn't complete (after 10 s): 0 packets in order, FIN on seq=20= | The timer isn't started again after a resend. | The timer after a resend. |
+| =testee 'send' was killed by SIGSEGV= | The bitmap is read beyond the end of the datagram. | The length check in front of the bitmap. |
+
+* Questions for when the group is green
+
+- Why may a covered packet never be uncovered, although a later ACK can show its bit as clear?
+- How many retransmissions did one loss cost in chapter 3.3, and how many now?
+- Is a clear bit a lost packet, or one that is merely late? Chapter 4.4 needs an answer.

@@ -1,0 +1,120 @@
+#+title: 9.1 Echo program: echoing a stream
+#+startup: showall
+
+This stage adds small programs that need more of your protocol code. The first is an echo server: it accepts a connection like your receiver and sends back every byte it receives as its own stream on the same connection, reading and writing in turns without waiting for either to finish. All cases test the echo program (=[testee: echo]=).
+
+|  Case | Title                                             |
+|-------+---------------------------------------------------|
+| 9.1.1 | one line comes back                               |
+| 9.1.2 | after the suite's FIN, the echo ends with a FIN   |
+| 9.1.3 | what goes in comes back, and the program exits    |
+| 9.1.4 | the echo starts while the input is still arriving |
+
+The suite starts the program as =echo= with one argument, the port. Add the line for it to your =fptest.toml=; =fptest.example.toml= has it.
+
+* What changes in the protocol, and why
+
+Nothing changes in the packets. A part of the protocol you have had since stage 1 gets used for the first time: a connection carries one stream in each direction ([[file:../../SPEC.org::*1. Overview][SPEC 1]]). After the handshake either side can send DATA, and each acknowledges what it receives.
+
+Each direction is a stream of its own. The echo's DATA packets start at seq 0 and txn 0, independently of the suite's numbers ([[file:../../SPEC.org::*5. Sending data][SPEC 5]]). Each direction also ends on its own ([[file:../../SPEC.org::*9. End of stream and closing][SPEC 9]]): the suite ends its stream with a FIN, the echo ACKs it, sends back the rest, and ends its own stream with a FIN. Only when the suite's FIN has arrived and the echo's FIN is acknowledged is the connection done, and the program exits with status 0.
+
+The difficulty is the program. An echo that reads until the suite's stream ends before writing returns nothing until the end. One that waits for its echo to be acknowledged before reading on lets the suite's packets pile up. It has to take what has arrived, hand it to the sending side, and look for more, blocking on neither side.
+
+#+begin_example
+ the suite                                   your echo program
+ DATA seq=0 "0000\n"         ------------>   read 5 bytes
+                             <------------   ACK cum=1
+                             <------------   DATA seq=0 "0000\n"   (its own stream)
+ ACK cum=1                   ------------>
+ DATA seq=1 FIN              ------------>   end of the suite's stream
+                             <------------   ACK cum=2
+                             <------------   DATA seq=1 FIN        (its own FIN)
+ ACK cum=2                   ------------>   both streams over: exit 0
+#+end_example
+
+A correct run of case 9.1.2:
+
+#+begin_example
+     8.5 ms  you received  DATA      conn_id=5eed1234 seq=0 txn=0 +5 bytes
+     8.5 ms  you received  DATA      conn_id=5eed1234 seq=1 txn=1 flags=FIN
+     8.5 ms  you sent      DATA      conn_id=5eed1234 seq=0 txn=0 +5 bytes
+     8.6 ms  you sent      DATA      conn_id=5eed1234 seq=1 txn=1 flags=FIN
+#+end_example
+
+An echo program that receives and acknowledges but never sends anything back stops here:
+
+#+begin_example
+9.1.1  FAIL  one line comes back  [testee: echo]
+  the suite's DATA packet was ACKed, but within 1 s only 0 of its 5 bytes came back
+  Your program should have: sent the 5 bytes of the suite's first DATA packet back as its own DATA
+                            within 1 s.
+  next: send back what arrives: every byte read from the connection goes out again on the same
+        connection, as the program's own stream starting at seq 0, without waiting for the end of
+        the suite's stream (spec 5, 6.1)
+  ...
+  |     11.6 ms  you received  DATA      conn_id=5eed1234 seq=0 txn=0 +5 bytes
+  |     11.7 ms  you sent      PROBE     conn_id=5eed1234 seq=1456 txn=0 +1456 bytes
+  |     15.1 ms  you sent      ACK       conn_id=5eed1234 cum=1 limit=1025 ack_txn=0 ack_delay=3321us nbits=0
+  |    112.2 ms  you sent      PROBE     conn_id=5eed1234 seq=1456 txn=0 +1456 bytes
+#+end_example
+
+* What your program has to do now
+
+The echo program waits for a connection on its port, as your receiver does, and then serves both directions.
+
+Every byte of the suite's stream goes out again in its own stream, in order and exactly once, without waiting for the suite's stream to end. A packet that arrives twice is echoed once: the program echoes the stream, not the packets. The echo's packets needn't match the suite's in size.
+
+When the suite's stream ends and everything before its FIN has been sent back, the program sends its own FIN. It keeps acknowledging and resending until its FIN is acknowledged, then exits with status 0 after the usual short linger.
+
+All the work of the earlier stages goes on in both directions.
+
+Case 9.1.4 sends 1.2 MB in ten parts with a pause after each; the echo of the first part must arrive before the suite sends the sixth.
+
+* Where it lands in your code
+
+The echo program is a new program, built on the same protocol code as your receiver and sender, and it needs both the receiving and the sending side of that code on one connection.
+
+The interesting question is what the program needs to ask of the protocol code. Anything that waits for one direction stops the other. The program has to be able to learn at once what has arrived so far, even if that is nothing yet; to hand over bytes to send without waiting for their acknowledgment; to learn that the peer's stream has ended, distinct from "nothing yet"; and to end its own stream while it keeps receiving. Meanwhile ACKs, resends, and probe answers must keep going out. How you provide this is your design; the cases only see the behaviour.
+
+* The first step
+
+Run =fpt next 9=. Case 9.1.1 sends one DATA packet with 5 bytes and no FIN. It passes once those 5 bytes come back as the start of the echo's own stream within a second.
+
+* C you'll need
+
+*Calls that return at once.* A descriptor in non-blocking mode never makes =read=, =recv=, or =send= wait. With nothing to read or no room to write, the call returns -1 with =errno= set to =EAGAIN= (or =EWOULDBLOCK=; check both): not an error, just "not now". =fcntl= switches the mode; =recv= with =MSG_DONTWAIT= does it for one call.
+
+#+begin_src c
+/* reading a keyboard without stopping a game loop */
+int flags = fcntl(STDIN_FILENO, F_GETFL);
+fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
+
+char key;
+ssize_t n = read(STDIN_FILENO, &key, 1);
+if (n == 1)                                             { /* a key */ }
+else if (n == 0)                                        { /* end of input */ }
+else if (errno == EAGAIN || errno == EWOULDBLOCK)       { /* nothing yet */ }
+else                                                    { perror("read"); }
+#+end_src
+
+=read= has three answers: a count for data, 0 for the end, -1 with =EAGAIN= for "nothing yet". The echo program needs to tell those three apart too.
+
+Free reading: [[https://beej.us/guide/bgnet/html/#blocking][Beej's Guide 7.1: Blocking]], [[https://beej.us/guide/bgnet/html/#fcntlman][Beej's Guide 9.11: fcntl()]], [[https://man7.org/linux/man-pages/man2/recv.2.html][recv(2)]].
+
+*Taking part of what was offered.* A call that accepts data without waiting may take only some of it, like =write= to a nearly full pipe, and reports how much; the caller keeps the rest for later. See [[https://beej.us/guide/bgnet/html/#sendall][Beej's Guide 7.4: Handling Partial send()s]] and [[file:../c-notes.org::#reading-stdin][C notes: reading stdin to its end]].
+
+* Why it breaks
+
+| What the suite says                                                                                       | Usual cause                                                                                             | Where to look                                        |
+|-----------------------------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------+------------------------------------------------------|
+| =the echo program didn't ACK the suite's DATA packet within 1 s=                                          | The program doesn't serve the receiving side, for example because it waits for something to send first. | What the echo program waits for.                     |
+| =the suite's DATA packet was ACKed, but within 1 s only 0 of its 5 bytes came back=                       | The program reads to the end of the suite's stream before sending, or what it hands over is never sent. | The order of reading and writing.                    |
+| =the echo: the expected 100 bytes came back, followed by 5 bytes too many=                                | Bytes are handed over twice, for example all of them again after only part was taken.                   | What the program keeps after a partial hand-over.    |
+| =the echo isn't complete 5 s after the suite's stream ended: 1 packet in order, no FIN yet, 5 of 5 bytes= | The end of the suite's stream isn't noticed, or doesn't lead to the echo's own FIN.                     | How the program learns that the peer's stream ended. |
+| =half of the input is sent and only 0 packets of echo have arrived= (in 9.1.4)                            | Everything is read before anything is written, or the echo waits for a large buffer to fill.            | The order of reading and writing.                    |
+
+* Questions for when the group is green
+
+- "Here is data", "nothing right now", "the stream is over": how does the echo program tell these apart, and what does it do in each case?
+- What would go wrong if the program closed everything as soon as the suite's FIN arrived?
+- Which protocol work must happen even while the echo program neither reads nor writes? What makes sure it happens?

@@ -1,0 +1,94 @@
+#+title: 5.5 Receiver: closing its own direction
+#+startup: showall
+
+A farpipe connection carries a stream in each direction. In this group your receiver ends its own stream too, which happens to be empty: it sends a FIN, waits until it is acknowledged, resends it if needed, and lingers briefly before it exits. All cases test the receiver (=[testee: recv]=).
+
+| Case  | Title                                                     |
+|-------+-----------------------------------------------------------|
+| 5.5.1 | the receiver ends its own direction with a FIN            |
+| 5.5.2 | after its FIN is ACKed, the receiver exits with status 0  |
+| 5.5.3 | the receiver stays until its FIN is ACKed                 |
+| 5.5.4 | the receiver resends its FIN until it's ACKed             |
+| 5.5.5 | a FIN that's repeated at the last moment still gets an ACK |
+
+* What changes in the protocol, and why
+
+After the handshake the two sides are peers ([[file:../../SPEC.org::*1. Overview][SPEC 1]]): each can send a stream and acknowledges what it receives. Your receiver has nothing to send, but its direction still has to be ended, so the other side knows nothing more is coming. Only when both FINs are acknowledged is the connection over ([[file:../../SPEC.org::*9. End of stream and closing][SPEC 9]]).
+
+An empty stream is just the FIN: a DATA packet with seq 0, the FIN flag, no payload, txn 0; a retransmission gets txn 1, 2, and so on. It is acknowledged and resent like any other DATA packet. So your receiver now receives ACKs: the peer answers with cum=1.
+
+Then the linger. The last ACK, the one for the peer's FIN, may have been lost; the peer would resend its FIN and wait for an answer. So the closing side stays a little longer and keeps answering. The reference stays until the peer has been quiet for two round trips plus 2 ms, at least 20 ms and at most 1 s, and never more than 3 s in all.
+
+#+begin_example
+  your receiver                               the suite
+                              <------------   DATA seq=1 FIN
+  ACK cum=2                   ------------>
+  DATA seq=0 txn=0 FIN        ------------>
+                              <------------   ACK cum=1
+  everything ACKed: linger
+          ... a repeated FIN from the suite gets another ACK cum=2 ...
+  quiet long enough: exit 0
+#+end_example
+
+A receiver that exits as soon as the incoming stream is complete fails the first case:
+
+#+begin_example
+5.5.1  FAIL  the receiver ends its own direction with a FIN  [testee: recv]
+  the testee exited with status 0 after the incoming stream ended, without sending a FIN of its own
+  Your program should have: sent a FIN of its own, on seq 0 with no payload, within 2 s of the end
+                            of the incoming stream.
+  next: each direction ends on its own: once the incoming stream has ended, the receiver has nothing
+        to send, so it ends its own stream with a DATA packet on seq 0 with the FIN flag and no
+        payload (spec 9)
+  ...
+  |      9.7 ms  you received  DATA      conn_id=5eed1234 seq=1 txn=1 flags=FIN
+  |      9.8 ms  you sent      ACK       conn_id=5eed1234 cum=2 limit=1025 ack_txn=1 ack_delay=0us nbits=0
+#+end_example
+
+* What your program has to do now
+
+When the incoming stream is complete, your receiver ACKs it as before and then sends its own FIN (5.5.1).
+
+It keeps reading packets. Once an ACK with cum past seq 0 arrives and the linger is over, it exits with status 0 and the whole stream on stdout (5.5.2). Without that ACK it doesn't exit: the suite ignores the FIN for a second and checks that your receiver still runs (5.5.3) and resends the FIN at least once, each copy with the next txn, backing off as in stage 4 (5.5.4).
+
+During the linger it answers whatever arrives as at any other time. In case 5.5.5 everything takes 50 ms to arrive; the suite ACKs your FIN and 30 ms later sends its own FIN again. That duplicate gets an ACK with cum=2. A receiver that lingers for two measured round trips is still there; one that leaves at once is not.
+
+* Where it lands in your code
+
+When your receiver is allowed to finish changes: the incoming stream is complete, its own FIN is acknowledged, and the linger is over.
+
+The rest is behaviour your sender already has, needed here for a single packet: numbering transmissions, resending on a deadline, recognizing an ACK that covers a packet, and measuring a round trip. Whether the receiver reuses your sender's code or does its own small version is your choice.
+
+The receiver's handling of incoming packets now has to act on ACKs too.
+
+* The first step
+
+Case 5.5.1 needs only the FIN itself: when the incoming stream is complete, send a DATA packet with seq 0, txn 0, the FIN flag and no payload before your receiver exits.
+
+* C you'll need
+
+*Deadlines for more than one thing.* Waiting for the ACK of the FIN there is a resend deadline; during the linger an end-of-linger deadline. Wait until the earliest one that is set, and after each wakeup check which has passed; a packet can arrive just before one. See [[file:../c-notes.org::#deadlines][C notes: waiting with a deadline]].
+
+*Exit status and stdout.* The stream must reach stdout before the exit with status 0. See [[file:../c-notes.org::#binary-output][C notes: binary data on stdout]] and [[file:../c-notes.org::#exit-status][C notes: exit status]].
+
+Free reading: [[https://beej.us/guide/bgnet/html/#close-and-shutdownget-outta-my-face][Beej's Guide 5.9: close() and shutdown()]], whose =shutdown= is the TCP counterpart of ending one direction, and [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.6][RFC 9293 3.6, on closing a TCP connection]], with its much longer TIME-WAIT.
+
+* Why it breaks
+
+| What the suite says | Usual cause | Where to look |
+|---------------------+-------------+---------------|
+| =the testee exited with status 0 after the incoming stream ended, without sending a FIN of its own= | The receiver leaves as soon as the incoming stream is complete. | When your receiver decides to finish. |
+| =expected an empty FIN on seq 0, got seq=2 flags=1 with 0 bytes= | The FIN takes its seq from the incoming stream. | Where the FIN's seq comes from. |
+| =the testee is still running 5 s after its stream was complete and ACKed= | The ACK isn't recognized as covering the FIN, or the linger never ends. | The handling of an ACK; the linger's deadline. |
+| =the testee exited with status 0 although its FIN was never ACKed= | The receiver leaves after sending the FIN instead of after its ACK. | When your receiver decides to finish. |
+| =the testee sent its FIN 1 time in 1 s without an ACK, expected at least 2= | The FIN has no resend deadline, or the wait has no timeout. | The resend deadline; the wait. |
+| =no ACK for a FIN that was repeated 30 ms after the testee's own FIN was ACKed= | No linger, or one shorter than the round trip. | What happens after the FIN is ACKed. |
+
+Messages with numbers are shown as a typical run prints them.
+
+* Questions for when the group is green
+
+- Why does a receiver that never sends data have to send a FIN at all?
+- Would it be wrong to send the FIN right after the handshake? What would change?
+- Why does the linger depend on the round trip instead of being a fixed time?
+- TCP's TIME-WAIT lasts minutes. What does TCP solve with that, and why is farpipe's linger so much shorter?

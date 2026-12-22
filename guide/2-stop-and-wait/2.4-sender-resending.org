@@ -3,14 +3,14 @@
 
 So far the suite has acknowledged every packet your sender sent. From now on it doesn't always: it pretends that packets got lost, and your sender has to notice the missing ACK and send the packet again. This is the step that turns the protocol from "works on a good day" into "works". All cases of the group test the sender (=[testee: send]=).
 
-| Case  | Title                                                        |
-|-------+--------------------------------------------------------------|
-| 2.4.1 | a packet that isn't ACKed is sent again                      |
-| 2.4.2 | the resend waits at least 150 ms                             |
-| 2.4.3 | a resent packet has a new, higher txn                        |
-| 2.4.4 | it keeps resending until the ACK comes                       |
+|  Case | Title                                                           |
+|-------+-----------------------------------------------------------------|
+| 2.4.1 | a packet that isn't ACKed is sent again                         |
+| 2.4.2 | the resend waits at least 150 ms                                |
+| 2.4.3 | a resent packet has a new, higher txn                           |
+| 2.4.4 | it keeps resending until the ACK comes                          |
 | 2.4.5 | an ACK that doesn't cover the packet doesn't stop the resending |
-| 2.4.6 | the FIN is resent until it's ACKed                           |
+| 2.4.6 | the FIN is resent until it's ACKed                              |
 
 * What changes in the protocol, and why
 
@@ -91,14 +91,14 @@ Free reading: [[https://beej.us/guide/bgnet/html/#blocking][Beej's Guide 7.1: Bl
 
 * Why it breaks
 
-| What the suite says | Usual cause | Where to look |
-|---------------------+-------------+---------------|
-| =no second copy of DATA seq=0 within 1500 ms= | The sender waits for an ACK without a time limit, or does nothing when the time runs out. | The wait for an ACK and what follows it. |
-| =the second copy of seq=0 has a different payload= | The packet's bytes were overwritten by the next read from stdin before an ACK covered it. | Where the payload of the packet in flight is kept. |
-| =seq=0 was resent after 51 ms, that's too eager (expected 200 ms or more)= | The timeout is too short, in the wrong unit, or the resend happens on any wakeup. | The timeout; the condition for a resend. |
-| =the second copy of seq=0 has txn=0, the first had txn=0: a retransmission needs a new, higher txn= | The packet is sent again with its old txn. | Where txn is assigned: on every transmission. |
-| =no second copy of DATA seq=0 after an ACK that acknowledged nothing within 1500 ms= | Any ACK is taken as covering the packet. | The comparison of cum with the packet's seq. |
-| =the FIN came once; the suite treated every copy as lost, and no further copy followed within 3 s= | The FIN is sent in a way that doesn't take part in resending. | How the FIN is sent compared with the data packets. |
+| What the suite says                                                                                 | Usual cause                                                                               | Where to look                                       |
+|-----------------------------------------------------------------------------------------------------+-------------------------------------------------------------------------------------------+-----------------------------------------------------|
+| =no second copy of DATA seq=0 within 1500 ms=                                                       | The sender waits for an ACK without a time limit, or does nothing when the time runs out. | The wait for an ACK and what follows it.            |
+| =the second copy of seq=0 has a different payload=                                                  | The packet's bytes were overwritten by the next read from stdin before an ACK covered it. | Where the payload of the packet in flight is kept.  |
+| =seq=0 was resent after 51 ms, that's too eager (expected 200 ms or more)=                          | The timeout is too short, in the wrong unit, or the resend happens on any wakeup.         | The timeout; the condition for a resend.            |
+| =the second copy of seq=0 has txn=0, the first had txn=0: a retransmission needs a new, higher txn= | The packet is sent again with its old txn.                                                | Where txn is assigned: on every transmission.       |
+| =no second copy of DATA seq=0 after an ACK that acknowledged nothing within 1500 ms=                | Any ACK is taken as covering the packet.                                                  | The comparison of cum with the packet's seq.        |
+| =the FIN came once; the suite treated every copy as lost, and no further copy followed within 3 s=  | The FIN is sent in a way that doesn't take part in resending.                             | How the FIN is sent compared with the data packets. |
 
 * Questions for when the group is green
 

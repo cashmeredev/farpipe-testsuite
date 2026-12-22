@@ -3,18 +3,18 @@
 
 Now the sender: it sends stdin as packets, one at a time, each after the ACK for the previous one, ends with a FIN, and exits once the FIN is ACKed. Here the suite plays a well-behaved receiver on a perfect link, so nothing has to be resent yet; that is [[file:2.4-sender-resending.org][chapter 2.4]]. All cases test the sender (=[testee: send]=).
 
-| Case   | Title                                                         |
-|--------+---------------------------------------------------------------|
-| 2.3.1  | the first DATA packet has seq 0, txn 0, and the start of the stream |
-| 2.3.2  | an empty stream is just a FIN                                 |
-| 2.3.3  | after the ACK for seq 0, the next piece of stdin goes out as seq 1 |
-| 2.3.4  | after the ACK for seq 0, a FIN on seq 1 ends a short stream   |
-| 2.3.5  | a 3000-byte stream takes several packets and ends with a FIN  |
-| 2.3.6  | a 5000-byte stream arrives intact                             |
-| 2.3.7  | no payload is larger than 1200 bytes                          |
-| 2.3.8  | seq numbers the stream, txn numbers the transmissions         |
-| 2.3.9  | the sender exits with status 0 once everything is ACKed       |
-| 2.3.10 | the sender doesn't leave while its FIN is unACKed             |
+|   Case | Title                                                               |
+|--------+---------------------------------------------------------------------|
+|  2.3.1 | the first DATA packet has seq 0, txn 0, and the start of the stream |
+|  2.3.2 | an empty stream is just a FIN                                       |
+|  2.3.3 | after the ACK for seq 0, the next piece of stdin goes out as seq 1  |
+|  2.3.4 | after the ACK for seq 0, a FIN on seq 1 ends a short stream         |
+|  2.3.5 | a 3000-byte stream takes several packets and ends with a FIN        |
+|  2.3.6 | a 5000-byte stream arrives intact                                   |
+|  2.3.7 | no payload is larger than 1200 bytes                                |
+|  2.3.8 | seq numbers the stream, txn numbers the transmissions               |
+|  2.3.9 | the sender exits with status 0 once everything is ACKed             |
+| 2.3.10 | the sender doesn't leave while its FIN is unACKed                   |
 
 * What changes in the protocol, and why
 

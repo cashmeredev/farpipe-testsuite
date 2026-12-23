@@ -98,14 +98,14 @@ Free reading: [[https://beej.us/guide/bgnet/html/#datagram][Beej's Guide 6.3: Da
 
 * Why it breaks
 
-| What the suite says | Usual cause | Where to look |
-|---------------------+-------------+---------------|
-| =no DATA packet from the testee within 1000 ms= | The sender is stuck before sending, often in a read that waits for more input than there is; in 2.3.2, the FIN for empty input is missing. | The code that reads stdin; the end-of-stdin case. |
-| =seq=0 came 5 times although the suite ACKed it with cum=1, and no seq=1 followed= | ACKs aren't read, or cum isn't compared with the packet in flight. | The code that reads an ACK; the decision after it. |
-| =after seq=0, the next new DATA packet has seq=1200, expected 1= | seq counts bytes instead of packets. | Where the next seq is computed. |
-| =the stream isn't complete (after 2 s): all 14 bytes arrived, but no FIN followed= | The end of stdin is noticed, but no FIN is sent. | The end-of-stdin case. |
-| =the largest payload was 1400 bytes, the limit without probing is 1200= | The read size allows more than 1200 bytes of payload. | The size you read from stdin. |
-| =the testee exited with status 0 although its FIN was never ACKed= | The sender leaves after sending the FIN instead of after its ACK. | What ends the sending. |
+| What the suite says                                                                | Usual cause                                                                                                                                | Where to look                                      |
+|------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------+----------------------------------------------------|
+| =no DATA packet from the testee within 1000 ms=                                    | The sender is stuck before sending, often in a read that waits for more input than there is; in 2.3.2, the FIN for empty input is missing. | The code that reads stdin; the end-of-stdin case.  |
+| =seq=0 came 5 times although the suite ACKed it with cum=1, and no seq=1 followed= | ACKs aren't read, or cum isn't compared with the packet in flight.                                                                         | The code that reads an ACK; the decision after it. |
+| =after seq=0, the next new DATA packet has seq=1200, expected 1=                   | seq counts bytes instead of packets.                                                                                                       | Where the next seq is computed.                    |
+| =the stream isn't complete (after 2 s): all 14 bytes arrived, but no FIN followed= | The end of stdin is noticed, but no FIN is sent.                                                                                           | The end-of-stdin case.                             |
+| =the largest payload was 1400 bytes, the limit without probing is 1200=            | The read size allows more than 1200 bytes of payload.                                                                                      | The size you read from stdin.                      |
+| =the testee exited with status 0 although its FIN was never ACKed=                 | The sender leaves after sending the FIN instead of after its ACK.                                                                          | What ends the sending.                             |
 
 * Questions for when the group is green
 

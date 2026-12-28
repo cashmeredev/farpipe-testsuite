@@ -82,14 +82,14 @@ Free reading: [[https://beej.us/guide/bgnet/html/#poll][Beej's Guide 7.2: poll()
 
 * Why it breaks
 
-| What the suite says | Usual cause | Where to look |
-|---------------------+-------------+---------------|
-| =the testee was silent for 3.5 s, a keepalive is due after 1 s= | The wait for packets has no timeout. | The wait for the next packet. |
-| =1 keepalive ACK arrived in 3.5 s, expected at least 2= | Sending the keepalive doesn't count as a send, so it isn't repeated. | What moves the keepalive deadline. |
-| =the testee is still running after 19 s of silence= | No idle timeout, or one restarted by the receiver's own keepalives. | What moves the idle deadline. |
-| =the testee exited with status 0 after 15.0 s, expected a nonzero exit status= | The timeout ends like a normal end. | How your receiver finishes. |
-| =the testee gave up after 5.0 s, expected about 15 s= | The idle timeout is too short, often a unit mixup. | The idle deadline. |
-| =the testee exited with status 1 although it got an ACK every second= | Only DATA packets restart the idle timeout. | What moves the idle deadline. |
+| What the suite says                                                            | Usual cause                                                          | Where to look                      |
+|--------------------------------------------------------------------------------+----------------------------------------------------------------------+------------------------------------|
+| =the testee was silent for 3.5 s, a keepalive is due after 1 s=                | The wait for packets has no timeout.                                 | The wait for the next packet.      |
+| =1 keepalive ACK arrived in 3.5 s, expected at least 2=                        | Sending the keepalive doesn't count as a send, so it isn't repeated. | What moves the keepalive deadline. |
+| =the testee is still running after 19 s of silence=                            | No idle timeout, or one restarted by the receiver's own keepalives.  | What moves the idle deadline.      |
+| =the testee exited with status 0 after 15.0 s, expected a nonzero exit status= | The timeout ends like a normal end.                                  | How your receiver finishes.        |
+| =the testee gave up after 5.0 s, expected about 15 s=                          | The idle timeout is too short, often a unit mixup.                   | The idle deadline.                 |
+| =the testee exited with status 1 although it got an ACK every second=          | Only DATA packets restart the idle timeout.                          | What moves the idle deadline.      |
 
 Messages with numbers are shown as a typical run prints them.
 

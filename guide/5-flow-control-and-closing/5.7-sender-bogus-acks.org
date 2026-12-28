@@ -3,12 +3,12 @@
 
 So far every ACK the suite sent your sender was honest. In this group some aren't: they acknowledge packets that were never sent, report a transmission that never happened, are cut off, or belong to another connection. Your sender has to ignore each of them completely and survive a stream of random junk. All cases test the sender (=[testee: send]=).
 
-| Case  | Title                                              |
+|  Case | Title                                              |
 |-------+----------------------------------------------------|
 | 5.7.1 | an ACK for packets that were never sent is ignored |
 | 5.7.2 | an ACK that reports a txn never used is ignored    |
 | 5.7.3 | a malformed ACK is ignored                         |
-| 5.7.4 | an ACK with the wrong conn_id is ignored           |
+| 5.7.4 | an ACK with the wrong =conn_id= is ignored         |
 | 5.7.5 | 300 junk datagrams don't disturb a sender          |
 
 * What changes in the protocol, and why

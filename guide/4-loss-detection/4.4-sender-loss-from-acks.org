@@ -80,13 +80,13 @@ Free reading: [[https://www.rfc-editor.org/rfc/rfc9002.html#section-6.1][RFC 900
 
 * Why it breaks
 
-| What the suite says | Usual cause | Where to look |
-|---------------------+-------------+---------------|
-| =seq=2 was resent 444 ms after its first copy, expected about 200 ms= | Only the timer repairs the hole. | What your sender does after handling an ACK. |
-| =the testee resent seq 2, but nothing was lost= (in 4.4.2) | The threshold is 2 instead of 3, or the time condition uses a round trip far too small. | The two conditions. |
-| =the testee resent seq 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, but only seq 2 was lost= | Covered packets are checked too, or the packet need not be before the reported transmission. | Which packets the check looks at. |
-| =the stream isn't complete (after 6 s): 2 packets in order, FIN on seq=20= | The resent copy keeps its old txn, or a packet declared lost is never sent. | Where txn and the sending time are set on a resend. |
-| =seq=2 was resent with a different payload (1200 bytes the first time, 0 bytes in txn=21)= | The resend takes its bytes from data already freed or reused. | Where the resend finds the payload. |
+| What the suite says                                                                        | Usual cause                                                                                  | Where to look                                       |
+|--------------------------------------------------------------------------------------------+----------------------------------------------------------------------------------------------+-----------------------------------------------------|
+| =seq=2 was resent 444 ms after its first copy, expected about 200 ms=                      | Only the timer repairs the hole.                                                             | What your sender does after handling an ACK.        |
+| =the testee resent seq 2, but nothing was lost= (in 4.4.2)                                 | The threshold is 2 instead of 3, or the time condition uses a round trip far too small.      | The two conditions.                                 |
+| =the testee resent seq 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, but only seq 2 was lost=        | Covered packets are checked too, or the packet need not be before the reported transmission. | Which packets the check looks at.                   |
+| =the stream isn't complete (after 6 s): 2 packets in order, FIN on seq=20=                 | The resent copy keeps its old txn, or a packet declared lost is never sent.                  | Where txn and the sending time are set on a resend. |
+| =seq=2 was resent with a different payload (1200 bytes the first time, 0 bytes in txn=21)= | The resend takes its bytes from data already freed or reused.                                | Where the resend finds the payload.                 |
 
 * Questions for when the group is green
 

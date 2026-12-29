@@ -68,14 +68,14 @@ Free reading: [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6][RFC 9
 
 * Why it breaks
 
-| What the suite says | Usual cause | Where to look |
-|---------------------+-------------+---------------|
-| =seq=1100 arrived although the limit was 1024= | The limit isn't read or isn't checked. | The condition before a new packet is sent. |
-| =seq=1024 arrived although the limit was 1024= | The comparison lets a seq equal to the limit through. | The comparison with the limit. |
-| =the first 1024 packets didn't arrive within 8 s: 0 packets in order, no FIN yet= | The limit starts at 0 instead of 1024. | The initial limit. |
-| =the stream isn't complete after 5 s: 1024 packets in order, no FIN yet= (in 5.2.2) | The limit is taken only once, or the sender stops waiting when nothing is in flight. | Where the limit is updated; the wait. |
-| =the testee stopped before seq 2047 after a lower limit showed up: 1500 packets in order, no FIN yet= | A lower limit is taken too. | Where the limit is updated. |
-| =seq=2050 arrived although the limit never went past 2048= | Some new packets skip the check, often the FIN. | Every place that sends a new packet. |
+| What the suite says                                                                                   | Usual cause                                                                          | Where to look                              |
+|-------------------------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------+--------------------------------------------|
+| =seq=1100 arrived although the limit was 1024=                                                        | The limit isn't read or isn't checked.                                               | The condition before a new packet is sent. |
+| =seq=1024 arrived although the limit was 1024=                                                        | The comparison lets a seq equal to the limit through.                                | The comparison with the limit.             |
+| =the first 1024 packets didn't arrive within 8 s: 0 packets in order, no FIN yet=                     | The limit starts at 0 instead of 1024.                                               | The initial limit.                         |
+| =the stream isn't complete after 5 s: 1024 packets in order, no FIN yet= (in 5.2.2)                   | The limit is taken only once, or the sender stops waiting when nothing is in flight. | Where the limit is updated; the wait.      |
+| =the testee stopped before seq 2047 after a lower limit showed up: 1500 packets in order, no FIN yet= | A lower limit is taken too.                                                          | Where the limit is updated.                |
+| =seq=2050 arrived although the limit never went past 2048=                                            | Some new packets skip the check, often the FIN.                                      | Every place that sends a new packet.       |
 
 Messages with numbers are shown as a typical run prints them.
 

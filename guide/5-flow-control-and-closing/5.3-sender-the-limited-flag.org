@@ -82,13 +82,13 @@ Free reading: [[https://www.rfc-editor.org/rfc/rfc9293.html#section-3.8.6.2.1][R
 
 * Why it breaks
 
-| What the suite says | Usual cause | Where to look |
-|---------------------+-------------+---------------|
-| =no packet carries the LIMITED flag, expected it on seq 1023= | The flag is never set, or it is set on a variable that doesn't end up in the packet. | The code that builds the header of a DATA packet. |
-| =LIMITED was set on seq 0, 1, 2, 3, 4, 5, 6, 7 and more, expected only seq 1023= | The condition is "more to send" alone, without "seq + 1 = limit", or the flag is set with the wrong value and lands on a bit that is set anyway. | The condition for the flag. |
-| =LIMITED was set on seq 1022, expected only seq 1023= | The comparison is off by one: =seq + 2 = limit= or =seq = limit= with a different notion of the limit. | The condition for the flag. |
-| =LIMITED was set on seq 1023, but the stream ended at the limit= | The flag is set on the packet at the limit even when it is the FIN. | The "more to send" part of the condition. |
-| =the first 1024 packets didn't arrive within 8 s: 1023 packets in order, no FIN yet= | Changing the flags changed something else: the FIN flag or the payload of the last packet is lost. | The code that builds the header of a DATA packet. |
+| What the suite says                                                                  | Usual cause                                                                                                                                      | Where to look                                     |
+|--------------------------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------------------------------------+---------------------------------------------------|
+| =no packet carries the LIMITED flag, expected it on seq 1023=                        | The flag is never set, or it is set on a variable that doesn't end up in the packet.                                                             | The code that builds the header of a DATA packet. |
+| =LIMITED was set on seq 0, 1, 2, 3, 4, 5, 6, 7 and more, expected only seq 1023=     | The condition is "more to send" alone, without "seq + 1 = limit", or the flag is set with the wrong value and lands on a bit that is set anyway. | The condition for the flag.                       |
+| =LIMITED was set on seq 1022, expected only seq 1023=                                | The comparison is off by one: =seq + 2 = limit= or =seq = limit= with a different notion of the limit.                                           | The condition for the flag.                       |
+| =LIMITED was set on seq 1023, but the stream ended at the limit=                     | The flag is set on the packet at the limit even when it is the FIN.                                                                              | The "more to send" part of the condition.         |
+| =the first 1024 packets didn't arrive within 8 s: 1023 packets in order, no FIN yet= | Changing the flags changed something else: the FIN flag or the payload of the last packet is lost.                                               | The code that builds the header of a DATA packet. |
 
 The messages with numbers in them are shown as a typical run prints them; the numbers differ with the fault.
 

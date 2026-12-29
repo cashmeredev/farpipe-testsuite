@@ -82,13 +82,13 @@ Free reading: [[https://beej.us/guide/bgnet/html/#close-and-shutdownget-outta-my
 
 * Why it breaks
 
-| What the suite says | Usual cause | Where to look |
-|---------------------+-------------+---------------|
-| =no ACK with cum=1 for DATA seq=0 within 200 ms, and no ACK at all= | The sender ignores every packet that isn't an ACK. | Where your sender looks at the packet type. |
-| =no ACK with cum=1 for DATA seq=0 within 200 ms, only ACKs with cum=0 txn=0= | cum of the incoming stream never moves. | What your sender records about the incoming stream. |
-| =no ACK with cum=2 for the FIN on seq=1 within 200 ms, and no ACK at all= | The peer's FIN is taken as the end of the sender's own stream. | The handling of the FIN flag on an incoming packet. |
-| =the stream isn't complete after 5 s: 1 packet in order, no FIN yet= | The sender exited on the suite's FIN, or stopped resending its own. | When your sender finishes; the resend deadline. |
-| =seq=1 was resent with a different payload (0 bytes the first time, 20 bytes in txn=2)= | The incoming payload overwrote the sender's own packet. | Where incoming payloads go. |
+| What the suite says                                                                     | Usual cause                                                         | Where to look                                       |
+|-----------------------------------------------------------------------------------------+---------------------------------------------------------------------+-----------------------------------------------------|
+| =no ACK with cum=1 for DATA seq=0 within 200 ms, and no ACK at all=                     | The sender ignores every packet that isn't an ACK.                  | Where your sender looks at the packet type.         |
+| =no ACK with cum=1 for DATA seq=0 within 200 ms, only ACKs with cum=0 txn=0=            | cum of the incoming stream never moves.                             | What your sender records about the incoming stream. |
+| =no ACK with cum=2 for the FIN on seq=1 within 200 ms, and no ACK at all=               | The peer's FIN is taken as the end of the sender's own stream.      | The handling of the FIN flag on an incoming packet. |
+| =the stream isn't complete after 5 s: 1 packet in order, no FIN yet=                    | The sender exited on the suite's FIN, or stopped resending its own. | When your sender finishes; the resend deadline.     |
+| =seq=1 was resent with a different payload (0 bytes the first time, 20 bytes in txn=2)= | The incoming payload overwrote the sender's own packet.             | Where incoming payloads go.                         |
 
 Messages with numbers are shown as a typical run prints them.
 
